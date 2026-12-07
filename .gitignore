@@ -1,0 +1,47 @@
+# Credentials. Do not publish them.
+secret/
+Wifi.txt
+wifi.txt
+.env
+.env.*
+*.pem
+*.key
+
+# Build output
+host/build/
+firmware/*/build/
+
+# ESP-IDF: sdkconfig is made from sdkconfig.defaults
+firmware/*/sdkconfig
+firmware/*/sdkconfig.old
+firmware/*/managed_components/
+
+# Flash images and dumps. A dump of a board can contain Bluetooth keys.
+*.bin
+*.elf
+*.map
+*.img
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.orig
+*.rej
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Local settings of tools
+.claude/

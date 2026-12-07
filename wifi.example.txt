@@ -1,0 +1,5 @@
+SSID: your-network-name
+Password: your-network-password
+eap_ssid: eduroam
+eap_identity: user@example.edu
+eap_password: your-enterprise-password

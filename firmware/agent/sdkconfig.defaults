@@ -1,0 +1,67 @@
+# Freenove ESP32-S3-WROOM CAM: 16MB flash, 8MB octal PSRAM
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SPEED_80M=y
+# Large malloc blocks go to PSRAM (mbedTLS handshake, part of the WiFi buffers); small blocks stay in internal RAM
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# The conversation uses the native USB port (USB-Serial-JTAG). Logs keep only warnings and above, so they do not mix into the conversation
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+# One 1.5 MB app partition at 0x10000 (as in the "single app (large)" table of IDF) and a 2 MB partition for files
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# The certificate of api.anthropic.com is checked with the root certificate bundle that comes with IDF
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_ESP_TLS_USING_MBEDTLS=y
+
+# WiFi credentials are only in RAM: the driver does not store configuration in NVS (the code also sets WIFI_STORAGE_RAM)
+CONFIG_ESP_WIFI_NVS_ENABLED=n
+# eduroam (WPA2-Enterprise)
+CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=y
+
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+
+# Files for scripts: names can have 63 characters
+CONFIG_SPIFFS_OBJ_NAME_LEN=64
+
+# Bluetooth LE for the conversation (ble.c): NimBLE, peripheral only, one connection.
+# Pairing: only LE Secure Connections (the old methods are off); the keys of paired devices are kept in NVS.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_SM_LEGACY=n
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+# The memory of the Bluetooth host comes from PSRAM: internal RAM is needed for Wi-Fi and the agent task
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+# Buffers of the Bluetooth host (256 bytes each). The default of 12 is too small when output and input cross.
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=32
+# Internal RAM is short (Wi-Fi, TLS and the 64 KB stack of the agent task need it), so the Bluetooth controller is
+# made small: its code runs from flash, and it has no scanner and no central role. Measured on the board: see README.
+CONFIG_BT_CTRL_BLE_MAX_ACT=2
+CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y
+CONFIG_BT_CTRL_BLE_MASTER=n
+CONFIG_BT_CTRL_BLE_SCAN=n
+CONFIG_BT_CTRL_BLE_ADV_REPORT_FLOW_CTRL_SUPP=n
+CONFIG_BT_CTRL_BLE_SCAN_DUPL=n

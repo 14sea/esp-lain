@@ -1,0 +1,623 @@
+/* esp-lain firmware: the board calls the Claude API by itself and talks to a person over the serial port (native USB port)
+ * or over Bluetooth LE (ble.c). Both carry the same lines; output goes to both.
+ *
+ * WiFi credentials and API key are not in firmware or flash: written over serial after each boot, kept in RAM only, lost on reset.
+ *   /wifi <hex of ssid> <hex of password>
+ *   /eap <ssid> <account> <password>            (all in hex; WPA2-Enterprise, for example eduroam)
+ *   /key <API key>
+ *   /set model|effort|cap <value>            (cap: spending limit in US dollars; changing these clears the conversation)
+ *   /status  /scan  /stats  /reset  /forget  /stop  /reboot
+ *   /wipe                                    (deletes the memory files of the model in flash, and clears the conversation)
+ *   /run <script>                            (runs a script directly, without the model; it uses the same script state)
+ *   /ble [on|off|forget|pair]                (Bluetooth: state; the changes work on the USB port only)
+ * The conversation is in RAM only. What the model wants to keep, it writes to files in flash ("memory/...");
+ * /reset and /forget do not touch these files.
+ * Any other line is text for the model. Ctrl-C (0x03) or /stop interrupts the current round, or the background task
+ * that runs at that moment.
+ *
+ * Two tasks: the console task reads the serial port and Bluetooth; the agent task owns the script state and the conversation.
+ * Everything that uses the script state runs in the agent task: turns, /run, /set, /reset, /wipe, /forget, /stats,
+ * and the background tasks of scripts (task.every), which run while the agent task waits.
+ * Status lines sent by the firmware start with "[lain] " (LINE_TAG); tools/chat.py on the host uses them to find the state.
+ * The firmware does not echo the characters it receives (so credentials never come back out of the serial port).
+ */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "driver/usb_serial_jtag.h"
+#include "esp_heap_caps.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "agent.h"
+#include "net.h"
+#include "board.h"
+#include "ble.h"
+
+#define VERSION "0.5"
+#define AGENT_STACK (64 * 1024)
+#define LINE_CAP 4096
+
+
+static SemaphoreHandle_t s_out_lock;
+static QueueHandle_t s_msgs;            /* text for the model: char * (from malloc) */
+static volatile bool s_busy = true, s_interrupt;       /* busy from the start until the start-up work is done */
+static ag_Agent *s_agent;
+static char *s_note;                    /* what the model must hear about the last reset; freed when it is delivered */
+static volatile int s_ntasks;           /* number of background tasks, for /status (the console task must not touch s_agent) */
+
+/* configuration kept in RAM only */
+static char s_key[200];
+static char s_model[64] = "claude-opus-5-5";
+static char s_effort[16] = "high";
+static int64_t s_cap_nusd = 2000000000LL;
+
+/* ---- Output ---- */
+static void out_raw(const char *s, size_t n)
+{
+    /* must not block when nobody reads the serial port: wait at most 200 ms per chunk, drop the data if it cannot be written */
+    while (n) {
+        int k = usb_serial_jtag_write_bytes(s, n, pdMS_TO_TICKS(200));
+        if (k <= 0)
+            break;
+        s += k;
+        n -= (size_t)k;
+    }
+}
+
+/* Output goes to the USB port and, if `ble` is set and a paired device listens, to Bluetooth too. */
+static void out_to(bool ble, const char *s, size_t n)
+{
+    size_t i, run = 0;
+    xSemaphoreTake(s_out_lock, portMAX_DELAY);
+    for (i = 0; i < n; i++)         /* \n to \r\n, so a bare terminal also shows it correctly */
+        if (s[i] == '\n') {
+            out_raw(s + run, i - run);
+            out_raw("\r\n", 2);
+            run = i + 1;
+        }
+    out_raw(s + run, n - run);
+    if (ble)
+        ble_write(s, n);
+    xSemaphoreGive(s_out_lock);
+}
+
+static void out(const char *s, size_t n)
+{
+    out_to(true, s, n);
+}
+
+#define LINE_TAG "[lain] "           /* tools/chat.py and firmware/blebridge know this text too */
+#define LINE_TAG_LEN (sizeof LINE_TAG - 1)
+
+static void vsay(bool ble, const char *fmt, va_list ap)
+{
+    char buf[400];
+    const int room = (int)(sizeof buf - LINE_TAG_LEN - 2);      /* the text, without the tag, the newline and the NUL */
+    int n;
+    memcpy(buf, LINE_TAG, LINE_TAG_LEN);
+    n = vsnprintf(buf + LINE_TAG_LEN, (size_t)room + 1, fmt, ap);
+    if (n < 0)
+        return;
+    n = n > room ? room : n;
+    buf[LINE_TAG_LEN + n] = '\n';
+    out_to(ble, buf, LINE_TAG_LEN + (size_t)n + 1);
+}
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsay(true, fmt, ap);
+    va_end(ap);
+}
+
+/* For lines that must not go out over the radio (a pairing code). */
+static void say_usb(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say_usb(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsay(false, fmt, ap);
+    va_end(ap);
+}
+
+void board_log(const char *fmt, ...)
+{
+    char buf[280];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    say("%s", buf);
+}
+
+/* ---- Platform interface of the harness ---- */
+static void *psram_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
+{
+    (void)ud;
+    (void)osize;
+    if (nsize == 0) {
+        heap_caps_free(ptr);
+        return NULL;
+    }
+    return heap_caps_realloc(ptr, nsize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+static int64_t now_ms(void *ud)
+{
+    (void)ud;
+    return esp_timer_get_time() / 1000;
+}
+
+static void sleep_ms(void *ud, int ms)
+{
+    (void)ud;
+    vTaskDelay(pdMS_TO_TICKS(ms) ? pdMS_TO_TICKS(ms) : 1);
+}
+
+static int poll_abort(void *ud)
+{
+    static int64_t last;
+    int64_t now = esp_timer_get_time();
+    (void)ud;
+    if (now - last > 50000) {       /* a long script gives up one tick every 50 ms, or the watchdog will complain */
+        vTaskDelay(1);
+        last = esp_timer_get_time();
+    }
+    return s_interrupt;
+}
+
+static bool s_in_text, s_in_think;
+static void on_event(void *ud, int ev, const char *s, size_t n)
+{
+    (void)ud;
+    switch (ev) {
+    case AG_EV_TEXT:
+        s_in_text = true;
+        out(s, n);
+        break;
+    case AG_EV_TEXT_END:
+        if (s_in_text)
+            out("\n", 1);
+        s_in_text = false;
+        break;
+    case AG_EV_THINKING:
+        if (!s_in_think)
+            out("\033[2m", 4);
+        s_in_think = true;
+        out(s, n);
+        break;
+    case AG_EV_THINKING_END:
+        if (s_in_think)
+            out("\033[0m\n", 5);
+        s_in_think = false;
+        break;
+    case AG_EV_TOOL_CODE:
+        out("\033[36m[run]\n", 11);
+        out(s, n);
+        out("\033[0m\n", 5);
+        break;
+    case AG_EV_TOOL_RESULT:
+        out("\033[33m[result]\n", 14);
+        out(s, n);
+        out("\033[0m\n", 5);
+        break;
+    case AG_EV_STATUS:
+        say("%.*s", (int)n, s);
+        break;
+    case AG_EV_ERROR:
+        say("error: %.*s", (int)n, s);
+        break;
+    }
+}
+
+static const char PLATFORM[] =
+    "a Freenove ESP32-S3-WROOM CAM board: ESP32-S3 (dual core, 240 MHz), 8 MB PSRAM, 16 MB flash, FreeRTOS from "
+    "ESP-IDF v5.3, connected to the network by Wi-Fi. On the board there are an OV2640 camera, a microSD slot, a WS2812 "
+    "RGB LED on GPIO 48 and an LED on GPIO 2. The camera has no driver in the firmware: its SCCB (I2C) bus is on SDA 4 "
+    "and SCL 5, XCLK on 15, D0-D7 on 11, 9, 8, 10, 12, 18, 17, 16, VSYNC 6, HREF 7, PCLK 13. A script can reach the "
+    "hardware through the functions listed by help(): GPIO, I2C, ADC, PWM, WS2812, the peripheral registers of the "
+    "chip, TCP connections, and files. The interpreter has 2 MB of memory. Files written with fs.write stay in "
+    "flash (2 MB) after a reset, and files named boot/<name>.lua run at every start, so this is where drivers and "
+    "tools that should stay belong; nothing else survives a reset. Background tasks are in RAM too: a boot script "
+    "must start the ones that should run after every reset, and after a reset that came while a background task "
+    "ran, the board starts in safe mode. A background task is on time within about 10 ms while the board is idle, "
+    "and up to about 2 seconds late while the board opens a connection to the API. A script that crashes the firmware resets the "
+    "board; the first message after such a reset starts with a [harness] note that shows the script. The person types on a serial terminal connected to the USB port of the board, or on a device connected over "
+    "Bluetooth LE; the firmware handles that link, scripts cannot use Bluetooth. Credentials are held in "
+    "RAM only, so a reset ends the session.";
+
+static bool agent_start(void)
+{
+    ag_Config c;
+    if (s_agent)
+        return true;
+    memset(&c, 0, sizeof c);
+    c.alloc = psram_alloc;
+    net_transport(&c.transport);
+    c.event = on_event;
+    c.now_ms = now_ms;
+    c.sleep_ms = sleep_ms;
+    c.poll = poll_abort;
+    c.session_text = store_session_text;
+    c.script_mark = store_mark_script;
+    c.api_key = s_key;
+    c.model = s_model;
+    c.effort = s_effort;
+    c.spend_cap_nusd = s_cap_nusd;
+    c.platform = PLATFORM;
+    c.setup_script = board_setup_script;
+    s_agent = ag_open(&c);
+    return s_agent != NULL;
+}
+
+static void stats(void);
+
+/* Commands that use the script state or the conversation. They run in the agent task, so they never run at the same
+ * time as a script or a background task. `line` is changed. */
+static void agent_command(char *line)
+{
+    char *argv[4];
+    int argc = 0;
+    char *p = strtok(line, " ");
+    while (p && argc < 4) {
+        argv[argc++] = p;
+        p = strtok(NULL, " ");
+    }
+    if (argc == 0)
+        return;
+    if (strcmp(argv[0], "/stats") == 0) {
+        stats();
+    } else if (strcmp(argv[0], "/set") == 0 && argc == 3) {
+        if (strcmp(argv[1], "model") == 0 && strlen(argv[2]) < sizeof s_model)
+            strcpy(s_model, argv[2]);
+        else if (strcmp(argv[1], "effort") == 0 && strlen(argv[2]) < sizeof s_effort)
+            strcpy(s_effort, argv[2]);
+        else if (strcmp(argv[1], "cap") == 0 && atof(argv[2]) > 0)
+            s_cap_nusd = (int64_t)(atof(argv[2]) * 1e9);
+        else {
+            say("error: /set model|effort|cap <value>");
+            return;
+        }
+        if (s_agent) {      /* these are fixed when the session is created; after a change, start again */
+            ag_close(s_agent);
+            s_agent = NULL;
+            say("setting changed; the conversation was cleared");
+        } else {
+            say("setting changed");
+        }
+    } else if (strcmp(argv[0], "/reset") == 0) {
+        if (s_agent)
+            ag_reset(s_agent);
+        say("conversation cleared");
+    } else if (strcmp(argv[0], "/wipe") == 0) {
+        int n = store_wipe_memory();
+        if (s_agent)        /* the system prompt of the conversation shows the old index, so the conversation goes too */
+            ag_reset(s_agent);
+        if (n < 0)
+            say("error: the file system is not available");
+        else
+            say("memory erased (%d files); conversation cleared", n);
+    } else if (strcmp(argv[0], "/forget") == 0) {
+        if (s_agent) {
+            ag_close(s_agent);
+            s_agent = NULL;
+        }
+        net_forget();
+        memset(s_key, 0, sizeof s_key);
+        say("credentials and conversation erased from RAM");
+    } else {
+        say("error: use /run <script>, /set model|effort|cap <value>, /reset, /wipe, /forget or /stats");
+    }
+}
+
+/* Called while the agent task waits for data from the API: the background tasks of scripts run here too.
+ * Returns the milliseconds until the next task is due, or -1. */
+static int agent_idle(void)
+{
+    return s_agent ? ag_tasks_run(s_agent) : -1;
+}
+
+static void agent_task(void *arg)
+{
+    char *msg;
+    (void)arg;
+    /* Start-up work that needs the large stack of this task: mount the files, then run the boot scripts. */
+    say("starting: files");
+    store_init();
+    say("starting: scripts");
+    if (!store_mounted())
+        say("error: cannot mount the file system; fs functions are not available");
+    if (store_safe_mode())
+        say("safe mode: %s", store_safe_reason());
+    s_note = store_boot_note();
+    if (!agent_start())
+        say("error: cannot start the script state");
+    net_set_idle(agent_idle);
+    s_busy = false;
+    say("esp-lain %s ready. Credentials live in RAM only: send /wifi (or /eap) and /key.", VERSION);
+    for (;;) {
+        int wait = -1;
+        if (s_agent) {
+            /* Nothing else runs now: this is the time for the background tasks. A /stop that came while nothing ran
+             * is not meant for the task that starts next. */
+            s_interrupt = false;
+            wait = ag_tasks_run(s_agent);
+            s_ntasks = ag_tasks_count(s_agent);
+        }
+        if (xQueueReceive(s_msgs, &msg, wait < 0 ? portMAX_DELAY : pdMS_TO_TICKS(wait) ? pdMS_TO_TICKS(wait) : 1) != pdTRUE)
+            continue;
+        s_interrupt = false;
+        if (strncmp(msg, "/run ", 5) == 0) {       /* a script from the person: no network, no model, not in the conversation */
+            static char res[4096];
+            int failed = 1;
+            if (!agent_start()) {
+                say("error: cannot start the script state");
+            } else {
+                failed = ag_script_exec(s_agent, msg + 5, strlen(msg + 5), "console", 0, res, sizeof res);
+                out(res, strlen(res));
+                out("\n", 1);
+            }
+            say(failed ? "failed" : "done");
+        } else if (msg[0] == '/') {
+            agent_command(msg);
+        } else if (!s_key[0]) {
+            say("error: no API key yet; send /key");
+        } else if (!net_has_wifi()) {
+            say("error: no Wi-Fi credentials yet; send /wifi or /eap");
+        } else if (!net_wait_up(20000)) {
+            say("error: Wi-Fi is not connected (%s)", net_last_error()[0] ? net_last_error() : "still trying");
+        } else if (!agent_start()) {
+            say("error: cannot start the agent (out of memory or bad model/effort name)");
+        } else {
+            ag_Stats before, after;
+            int rc;
+            if (s_note)         /* ag_note replaces a note that was not delivered, so this is safe to repeat */
+                ag_note(s_agent, s_note, strlen(s_note));
+            ag_stats(s_agent, &before);
+            rc = ag_turn(s_agent, msg, strlen(msg));
+            ag_stats(s_agent, &after);
+            if (s_note && after.requests > before.requests) {       /* a request with the note got an answer */
+                free(s_note);
+                s_note = NULL;
+            }
+            say(rc == 0 ? "done" : "failed");
+        }
+        free(msg);
+        s_ntasks = s_agent ? ag_tasks_count(s_agent) : 0;
+        s_busy = false;
+    }
+}
+
+/* ---- Commands ---- */
+static int unhex(const char *h, char *dst, size_t cap)
+{
+    size_t n = strlen(h), i;
+    if (n % 2 || n / 2 >= cap)
+        return -1;
+    for (i = 0; i < n / 2; i++) {
+        unsigned v;
+        if (sscanf(h + 2 * i, "%2x", &v) != 1)
+            return -1;
+        dst[i] = (char)v;
+    }
+    dst[n / 2] = 0;
+    return (int)(n / 2);
+}
+
+static void scan_cb(void *ud, const char *ssid, int rssi, bool enterprise)
+{
+    char hex[72];
+    size_t i, n = strlen(ssid);
+    (void)ud;
+    for (i = 0; i < n && i < 32; i++)
+        sprintf(hex + 2 * i, "%02x", (unsigned char)ssid[i]);
+    say("ap %s %d %s", hex, rssi, enterprise ? "eap" : "psk");     /* the name is in hex, not shown directly */
+}
+
+static void status(void)
+{
+    size_t fs_total, fs_used;
+    char ble[112];
+    store_usage(&fs_total, &fs_used);
+    ble_info(ble, sizeof ble);
+    say("status version=%s wifi=%s ip=%s rssi=%d key=%s busy=%d model=%s effort=%s cap=%d.%02d heap=%u psram=%u safe=%d fs=%u/%u tasks=%d %s", VERSION,
+        !net_has_wifi() ? "none" : net_up() ? "up" : "connecting", net_ip(), net_rssi(), s_key[0] ? "set" : "none", (int)s_busy, s_model,
+        s_effort, (int)(s_cap_nusd / 1000000000), (int)(s_cap_nusd % 1000000000 / 10000000),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        (int)store_safe_mode(), (unsigned)fs_used, (unsigned)fs_total, (int)s_ntasks, ble);
+    if (net_has_wifi() && !net_up() && net_last_error()[0])
+        say("wifi: %s", net_last_error());
+}
+
+static void stats(void)
+{
+    ag_Stats st;
+    if (!s_agent) {
+        say("stats: no conversation yet");
+        return;
+    }
+    ag_stats(s_agent, &st);
+    say("stats requests=%d messages=%d context_bytes=%u context_tokens=%d in=%d cache_read=%d cache_write=%d out=%d spent=$%d.%04d dropped=%d",
+        st.requests, st.messages, (unsigned)st.context_bytes, (int)st.context_tokens, (int)st.in_tokens, (int)st.cache_read_tokens,
+        (int)st.cache_write_tokens, (int)st.out_tokens, (int)(st.spent_nusd / 1000000000), (int)(st.spent_nusd % 1000000000 / 100000),
+        st.thinking_dropped);
+}
+
+/* Commands that the console task runs at once: they do not use the script state.
+ * from_ble: the line came over Bluetooth. Such a line cannot change who may connect over Bluetooth. */
+static void command(char *line, bool from_ble)
+{
+    char *argv[5];
+    int argc = 0;
+    char *p = strtok(line, " ");
+    while (p && argc < 5) {
+        argv[argc++] = p;
+        p = strtok(NULL, " ");
+    }
+    if (argc == 0)
+        return;
+    if (strcmp(argv[0], "/status") == 0) {
+        status();
+    } else if (strcmp(argv[0], "/stop") == 0) {
+        s_interrupt = true;
+    } else if (strcmp(argv[0], "/reboot") == 0) {
+        say("restarting");
+        vTaskDelay(pdMS_TO_TICKS(100));     /* let the line go out */
+        esp_restart();
+    } else if (strcmp(argv[0], "/ble") == 0 && argc <= 2) {
+        char info[112];
+        if (argc == 2 && from_ble) {
+            say("error: /ble %s works on the USB port only", argv[1]);
+        } else if (argc == 2 && strcmp(argv[1], "on") == 0) {
+            ble_enable(true);
+        } else if (argc == 2 && strcmp(argv[1], "off") == 0) {
+            ble_enable(false);
+        } else if (argc == 2 && strcmp(argv[1], "forget") == 0) {
+            say("bluetooth: %d pairing(s) deleted", ble_forget());
+        } else if (argc == 2 && strcmp(argv[1], "pair") == 0) {
+            ble_allow_pairing();
+        } else if (argc == 2) {
+            say("error: /ble, /ble on, /ble off, /ble forget or /ble pair");
+            return;
+        }
+        ble_info(info, sizeof info);
+        say("bluetooth %s", info);
+    } else if (s_busy) {
+        say("busy: wait for the current turn (or the start-up) or send /stop");
+    } else if (strcmp(argv[0], "/wifi") == 0 && (argc == 2 || argc == 3)) {
+        char ssid[33], pw[65] = "";
+        if (unhex(argv[1], ssid, sizeof ssid) < 1 || (argc == 3 && unhex(argv[2], pw, sizeof pw) < 0)) {
+            say("error: /wifi takes the SSID and the password as hexadecimal");
+            return;
+        }
+        net_set_wifi(ssid, NULL, pw);
+        memset(pw, 0, sizeof pw);
+        say("wifi credentials stored in RAM; connecting");
+    } else if (strcmp(argv[0], "/eap") == 0 && argc == 4) {
+        char ssid[33], id[96], pw[65];
+        if (unhex(argv[1], ssid, sizeof ssid) < 1 || unhex(argv[2], id, sizeof id) < 1 || unhex(argv[3], pw, sizeof pw) < 1) {
+            say("error: /eap takes SSID, identity and password as hexadecimal");
+            return;
+        }
+        net_set_wifi(ssid, id, pw);
+        memset(pw, 0, sizeof pw);
+        memset(id, 0, sizeof id);
+        say("wifi credentials stored in RAM; connecting");
+    } else if (strcmp(argv[0], "/key") == 0 && argc == 2) {
+        if (strlen(argv[1]) < 20 || strlen(argv[1]) >= sizeof s_key) {
+            say("error: that does not look like an API key");
+            return;
+        }
+        strcpy(s_key, argv[1]);
+        say("api key stored in RAM (%d characters)", (int)strlen(s_key));
+    } else if (strcmp(argv[0], "/scan") == 0) {
+        int n = net_scan(scan_cb, NULL);
+        say("scan done %d", n);
+    } else {
+        say("error: unknown command. /status /scan /wifi /eap /key /set /stats /run /reset /wipe /forget /stop /reboot /ble");
+    }
+}
+
+/* Is this a command that the agent task must run? */
+static bool for_agent(const char *line)
+{
+    static const char *const names[] = {"/run", "/set", "/reset", "/wipe", "/forget", "/stats"};
+    size_t i;
+    for (i = 0; i < sizeof names / sizeof names[0]; i++) {
+        size_t n = strlen(names[i]);
+        if (strncmp(line, names[i], n) == 0 && (line[n] == 0 || line[n] == ' '))
+            return true;
+    }
+    return false;
+}
+
+/* The bytes of one source are collected into lines here. Each source has its own buffer, so a line from USB and a
+ * line from Bluetooth cannot mix. */
+typedef struct {
+    char *line;         /* LINE_CAP bytes */
+    size_t len;
+    bool overflow;
+    bool from_ble;
+} Input;
+
+static void feed(Input *in, const char *buf, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        char c = buf[i];
+        if (c == 3) {               /* Ctrl-C */
+            s_interrupt = true;
+            continue;
+        }
+        if (c != '\n' && c != '\r') {
+            if (in->len < LINE_CAP - 1)
+                in->line[in->len++] = c;
+            else
+                in->overflow = true;
+            continue;
+        }
+        in->line[in->len] = 0;
+        if (in->overflow) {
+            say("error: line too long (limit %d bytes)", LINE_CAP - 1);
+        } else if (in->len && in->line[0] == '/' && !for_agent(in->line)) {
+            command(in->line, in->from_ble);
+        } else if (in->len) {
+            char *copy;
+            if (s_busy) {
+                say("busy: wait for the current turn or send /stop");
+            } else if ((copy = malloc(in->len + 1)) != NULL) {
+                memcpy(copy, in->line, in->len + 1);
+                s_busy = true;
+                if (xQueueSend(s_msgs, &copy, 0) != pdTRUE) {
+                    free(copy);
+                    s_busy = false;
+                }
+            }
+        }
+        memset(in->line, 0, in->len);       /* this line may be a key or a password */
+        in->len = 0;
+        in->overflow = false;
+    }
+}
+
+static void console_task(void *arg)
+{
+    static char usb_line[LINE_CAP];
+    Input usb = {.line = usb_line}, ble = {.from_ble = true};
+    (void)arg;
+    ble.line = heap_caps_malloc(LINE_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    for (;;) {
+        char buf[128], note[96];
+        int n = usb_serial_jtag_read_bytes(buf, sizeof buf, pdMS_TO_TICKS(20));
+        feed(&usb, buf, n);
+        while (ble.line && (n = (int)ble_read(buf, sizeof buf)) > 0)
+            feed(&ble, buf, n);
+        if (!ble_ready())       /* the device is gone: half a line from it must not join its next line */
+            ble.len = 0;
+        while (ble_event(note, sizeof note))
+            say_usb("%s", note);
+        memset(buf, 0, sizeof buf);
+    }
+}
+
+void app_main(void)
+{
+    usb_serial_jtag_driver_config_t ucfg = {.rx_buffer_size = 8192, .tx_buffer_size = 8192};
+    usb_serial_jtag_driver_install(&ucfg);
+    s_out_lock = xSemaphoreCreateMutex();
+    s_msgs = xQueueCreate(1, sizeof(char *));
+    /* The agent task first: its stack is one large block of internal RAM, and Wi-Fi leaves no block of this size. */
+    bool agent_ok = xTaskCreatePinnedToCore(agent_task, "agent", AGENT_STACK, NULL, 5, NULL, 1) == pdPASS;
+    net_init();
+    ble_init();
+    xTaskCreatePinnedToCore(console_task, "console", 8192, NULL, 6, NULL, 0);
+    if (!agent_ok)
+        say("error: not enough internal RAM for the agent task; the firmware cannot work");
+}

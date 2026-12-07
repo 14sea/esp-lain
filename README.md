@@ -1,0 +1,548 @@
+# esp-lain
+
+esp-lain is an agent harness that runs on an ESP32-S3 board. The board connects to the Claude API through Wi-Fi. No computer is necessary between the board and the API. The model operates the board through scripts in a small script language. You speak with the model through the USB serial port or through Bluetooth LE.
+
+This project has its own script interpreter, HTTP client, JSON functions and harness. ESP-IDF supplies the hardware drivers, TLS, the Bluetooth stack and the file system.
+
+## Status
+
+| Part | Status |
+|---|---|
+| Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
+| Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
+| Board firmware (`firmware/agent`) | Version 0.5. |
+| Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, TCP, files. |
+| Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
+| Memory of the model in flash, reset record | Complete. Tested on the board. |
+| Background tasks | Complete. Tested on the board. |
+| Conversation through Bluetooth LE | Complete. Tested with a second ESP32-S3 board as the bridge. Not tested with a telephone. |
+| Bridge firmware (`firmware/blebridge`) | Version 0.1. |
+
+## How the system operates
+
+1. You send a message to the board.
+2. The firmware sends the conversation to the API.
+3. The model has one tool, `run`. This tool runs a script on the board.
+4. The result of the script goes back to the model.
+5. Steps 3 and 4 occur again until the model gives its answer.
+
+The model can keep its work on the board:
+
+- The global variables of the scripts stay between the calls of the tool.
+- A script can write files to flash. A file with the name `boot/<name>.lua` runs after each reset. Thus the model can write a driver one time and use it after a reset.
+- A script can start a background task. The task continues to run after the script ends.
+- The model keeps notes in files in flash. The firmware shows the index of the notes to the model when a conversation starts.
+
+The conversation is in RAM only. A reset erases it.
+
+## Security
+
+- The firmware contains no credentials, and it does not write credentials to flash. The Wi-Fi credentials and the API key are in RAM only. Send them again after each reset.
+- A script cannot read the API key. Refer to the warning about `reg` in "Board functions for scripts".
+- The harness stops when the estimated cost gets to the spending cap. The default cap is 2 dollars.
+- A device that is paired through Bluetooth can do all that the USB port can do. Pair only your own devices.
+- For WPA2-Enterprise, the firmware does not examine the certificate of the authentication server.
+- Git ignores the `secret/` directory. Do not publish its contents.
+
+WARNING: Do not connect hardware that an incorrect output signal can damage. The firmware runs the scripts of the model immediately. There is no approval step.
+
+## Necessary items
+
+Hardware:
+
+- A Freenove ESP32-S3-WROOM CAM board (ESP32-S3, 16 MB flash, 8 MB PSRAM).
+- A USB cable to the native USB port of the board.
+- A 2.4 GHz Wi-Fi network (WPA2 with a password, or WPA2-Enterprise).
+- Optional: a second ESP32-S3 board for the Bluetooth bridge.
+
+Software:
+
+- ESP-IDF v5.3.2.
+- Python 3 with `pyserial`.
+- GCC, `make` and the OpenSSL development files, for the programs and the tests on the host computer.
+- A Claude API key. Each request to the API costs money.
+
+## Start
+
+1. Put the API key in the file `secret/claude_api.txt`. The file can contain other text.
+2. Copy `wifi.example.txt` to `secret/wifi.txt` and put your values in it. The file can contain a network with a password, a WPA2-Enterprise network, or the two. Remove the lines of a network that you do not have.
+3. Build the firmware and write it to the board:
+
+   ```sh
+   cd firmware/agent
+   idf.py build
+   python -m esptool --chip esp32s3 -p <port> write_flash 0x8000 build/partition_table/partition-table.bin 0x10000 build/esp_lain.bin
+   ```
+
+4. Start a conversation:
+
+   ```sh
+   python tools/chat.py
+   ```
+
+The command in step 3 does not write a bootloader. If the board has no ESP-IDF bootloader, use `idf.py -p <port> flash`.
+
+The partition table has the application at `0x10000` (1.5 MB) and a 2 MB partition for files at `0x200000`. The first start formats the file partition.
+
+### tools/chat.py
+
+`tools/chat.py` sends the credentials to the board and shows the conversation. It does not print credentials or network names. It opens the serial port in a sequence that does not reset the board.
+
+```sh
+python tools/chat.py                         # a conversation; Ctrl-C stops the current turn, Ctrl-D stops the program
+python tools/chat.py "your message"          # one message
+python tools/chat.py --reset "your message"  # starts a new conversation first
+python tools/chat.py --run 'return sys.info().uptime_s'   # runs a script without the model
+python tools/chat.py --status                # shows the status of the board
+python tools/chat.py --wipe                  # deletes the memory files of the model
+```
+
+| Option | Function |
+|---|---|
+| `--port <port>` | The serial port, or `socket://host:port` for a relay. The default is the only Espressif USB port. |
+| `--wifi-file <file>`, `--key-file <file>` | The credential files. The defaults are `secret/wifi.txt` and `secret/claude_api.txt`. |
+| `--wifi auto\|home\|eap` | Selects the network when the Wi-Fi file contains two networks. The default (`auto`) uses the network that is in range. |
+| `--model`, `--effort`, `--cap` | Change the model, the effort and the spending cap in dollars. |
+| `--run <script>` | Runs a script directly. It is free, because it does not use the API. Add `--net` if the script uses the network. |
+| `--reset`, `--wipe`, `--reboot` | Send the commands with the same names. Refer to "Commands of the firmware". |
+| `--timeout <seconds>` | The time without output after which the program stops a turn. The default is 180. |
+| `--ble`, `--passkey <code>`, `--unpair` | Use the Bluetooth bridge. Refer to "The bridge". |
+
+### Commands of the firmware
+
+A line that starts with `/` is a command. All other lines are messages for the model. A line can have a maximum of 4095 bytes. Each status line of the firmware starts with `[lain]`.
+
+| Command | Function |
+|---|---|
+| `/wifi <ssid> <password>` | Sets a network with a password. The values are hexadecimal. |
+| `/eap <ssid> <identity> <password>` | Sets a WPA2-Enterprise network. The values are hexadecimal. |
+| `/key <key>` | Sets the API key. |
+| `/set model\|effort\|cap <value>` | Changes a setting. This clears the conversation and starts the script state again. |
+| `/status`, `/stats`, `/scan` | Show the status, the usage, and the networks in range. |
+| `/run <script>` | Runs a script directly. The script and its output do not go to the model. No network and no key are necessary. The output can have a maximum of 4096 bytes. |
+| `/reset` | Clears the conversation. The memory files stay. |
+| `/wipe` | Deletes the memory files of the model and clears the conversation. Other files stay. |
+| `/forget` | Erases the credentials and the conversation from RAM. The memory files stay. |
+| `/stop` or Ctrl-C | Stops the current turn. If a background task runs at that time, the firmware removes that task. |
+| `/reboot` | Starts the board again. This erases the credentials. |
+| `/ble` | Shows the Bluetooth status. |
+| `/ble on`, `/ble off` | Start and stop Bluetooth. After a reset, Bluetooth is on. USB port only. |
+| `/ble forget` | Deletes all pairings and closes the connection. USB port only. |
+| `/ble pair` | Lets devices pair again after too many failed pairings. USB port only. |
+
+## The harness: agent
+
+`components/agent` is the harness. The source is C99 and has no platform dependencies. The platform supplies a TLS byte stream, a clock and an output function. The HTTP/1.1 client, the chunked decoding, the server-sent events and the JSON functions are a part of the harness.
+
+The design uses these ideas from the FreeHand project of Microsoft Research (MIT license). This project contains no FreeHand code, and it has no connection with Microsoft.
+
+- The model has one tool, `run`. This tool runs a sal script. The global variables stay between the calls.
+- The model sets the time limit of each script (`timeout_ms`).
+- The harness adds a `[harness]` line to each user message. The line gives the request number, the context size, the token counts, the cost, the memory use and the number of background tasks.
+- The harness does not compact the conversation automatically. The model does this with script functions.
+
+### System prompt
+
+The harness makes the system prompt when a conversation starts. The prompt then stays the same until a command clears the conversation. A change makes the prompt cache and the thinking blocks invalid. The prompt contains these parts:
+
+- A description of the device, which the platform supplies.
+- The name and the parameters of each script function that is not in the standard libraries. Thus the model does not have to call `help()` for the list.
+- A text that the platform supplies when the conversation starts (`session_text` in `ag_Config`). The firmware uses this text for the memory of the model.
+
+The platform can give the model a note with `ag_note()`. The harness puts the note before the subsequent message of the user and sends it one time. The firmware uses a note to tell the model about a reset.
+
+### Script functions of the harness
+
+| Function | Purpose |
+|---|---|
+| `help([name])` | Gives the descriptions of all the functions that are not in the standard libraries, or of one function or one group. |
+| `millis()`, `sleep(ms)` | Time. The background tasks that are due run during `sleep`. |
+| `ctx.list()`, `ctx.get(i)`, `ctx.count()`, `ctx.stats()` | Show the stored conversation. |
+| `ctx.drop(i, j)` | Deletes messages. The harness does not accept a deletion that makes the conversation invalid. |
+| `ctx.compact(summary)` | Replaces the full conversation with a summary when the script ends. |
+| `task.every(ms, fn [, name [, limit_ms]])` | Registers a periodic background task. |
+| `task.after(ms, fn [, name [, limit_ms]])` | Registers a background task that runs one time. |
+| `task.stop(id or name)`, `task.list()`, `task.log([clear])` | Stop a task, show the tasks, show the output of the tasks. |
+
+### Background tasks
+
+A background task is a script function that the harness calls later, in the same interpreter. The function continues to run after the script ends. Thus a driver or a monitor that the model wrote can continue to operate.
+
+- There is one interpreter and no preemption. Two script functions do not run at the same time.
+- The tasks that are due run while the board is idle and while the board waits for data from the API. They also run while a script is in `sleep()`.
+- A task does not run while a different script runs, unless that script is in `sleep()`. Thus a task can be late. The harness does not run the missed periods later.
+- Each run has a time limit. The default is 1 second and the maximum is 10 seconds.
+- If a task causes an error or runs longer than its limit, the harness removes the task. The subsequent message to the model then contains a `[harness]` line with the reason.
+- The output of `print` in a task goes to a log of 4096 bytes. `task.log()` gives the log.
+- `ctx.drop` and `ctx.compact` are not available in a task.
+- There can be 16 tasks. A new task with the name of a current task replaces that task.
+- The tasks are in RAM. A new conversation does not stop them. A reset removes them.
+
+### Protections
+
+- The API key stays in the memory of the caller. The harness does not copy it, store it or print it.
+- The harness stops when the estimated cost gets to the spending cap.
+- A script has a time limit and a memory limit. On the board, the interpreter has 2 MB of memory.
+- The output that goes back to the model has a length limit.
+
+### API settings
+
+- Model: `claude-opus-5-5`. Effort: `high`. Adaptive thinking with summaries.
+- The request is a stream. The tool definition has `eager_input_streaming`, thus the harness does a strict check of the tool input.
+- `thinking.block_binding.prefix_mismatch_behavior` is `drop_block`. When the model deletes messages, the API discards the thinking blocks that are no longer valid. The harness then removes these blocks from the stored conversation.
+- `fallbacks` is `"default"`.
+- Prompt caching is on. The harness sends the stored messages again byte for byte.
+
+## The board firmware
+
+`firmware/agent` is an ESP-IDF v5.3.2 project for the Freenove ESP32-S3-WROOM CAM board. The firmware connects to the API through Wi-Fi and TLS (`esp_tls` with the certificate bundle of ESP-IDF).
+
+### Board functions for scripts
+
+`help()` in a script gives the full list with the parameters and the return values.
+
+| Group | Functions |
+|---|---|
+| `sys` | `info`, `micros`, `delay_us` |
+| `gpio` | `mode`, `read`, `write` |
+| `i2c` | `setup`, `stop`, `scan`, `write`, `read`, `xfer` |
+| `adc` | `read` (GPIO 1 to 10) |
+| `pwm` | `start`, `stop` (10 Hz to 40 MHz; also the clock for an external device) |
+| `ws2812` | `write` |
+| `reg` | `read`, `write` (the peripheral registers of the chip) |
+| `tcp` | `connect`, `send`, `recv`, `close` (no TLS) |
+| `fs` | `read`, `write`, `append`, `list`, `remove`, `rename`, `size`, `info` |
+| | `dofile` |
+
+- An input or output function that fails gives `nil` and a message. An incorrect argument causes an error.
+- A function that waits obeys the time limit of the script.
+- `fs.list([prefix])` gives a sorted list of file names. `fs.size(name)` gives the size of one file.
+- GPIO 19 and 20 (USB) and GPIO 22 to 37 (flash and PSRAM) are not available.
+- `reg.write` does not accept the eFuse registers, because a write to eFuse is permanent. It also does not accept the SPI0 and SPI1 registers. The registers of the USB serial port are not available.
+- The firmware has no camera driver. The model can write one with `i2c`, `pwm` and `reg`.
+
+WARNING: Be careful with `reg`. An incorrect address or value can cause a reset.
+
+WARNING: Use an API key that you can revoke. With `reg`, a script can use a peripheral with DMA to copy RAM. Thus `reg` decreases the protection of the key against a script.
+
+### Files and boot scripts
+
+- The file system is SPIFFS, which is a part of ESP-IDF. It has no directories. A name can contain `/`.
+- `fs.write` first writes a temporary file and then replaces the old file. A loss of power does not damage the old file.
+- Each file with the name `boot/<name>.lua` runs when the script state starts, in the sequence of the names. Each one has a time limit of 5 seconds. An error in one boot script does not stop the others.
+
+### Memory of the model
+
+The model keeps what it must know later in files in flash.
+
+- The memory is a set of usual files. Their names start with `memory/`. The model writes them with the `fs` functions.
+- `memory/index.md` is the index. It has one line for each entry. An entry is a short fact, or the name of a file `memory/<name>.md` that contains the details.
+- When a conversation starts, the firmware puts the rules of the memory and a copy of the index into the system prompt. The copy has a maximum of 2048 bytes. If the index is longer, the firmware shows complete lines only and tells the model to make the index shorter.
+- A change to the index during a conversation does not change the system prompt. The subsequent conversation shows the change.
+- The rules tell the model to write an entry immediately, because a reset can occur at any time. They also tell the model what to record and what not to record. For example, the model must not record credentials.
+- `/reset` and `/forget` do not change the memory files. `/wipe` deletes them.
+
+### Reset record
+
+While a script runs, the firmware keeps the text of the script in RTC memory. A reset does not erase RTC memory. The firmware does not write this record to flash.
+
+- If the board resets while a script runs, the subsequent start finds the record.
+- The first message of the subsequent conversation then starts with a `[harness]` note. The note gives the reset reason, the name of the script, and a maximum of the first 3072 bytes of the script.
+- The note also tells the model when the board is in safe mode.
+- A loss of power erases RTC memory. Thus there is no record after a loss of power.
+
+### Background tasks on the board
+
+- When the board is idle, a task starts a maximum of approximately 10 ms late.
+- While the board opens a connection to the API, a task can be approximately 1 to 2 seconds late.
+- A boot script must start each task that must run after a reset.
+- `/reset` does not stop the tasks. `/set` starts the script state again. Thus it removes the tasks and runs the boot scripts again.
+- The firmware runs the commands `/run`, `/set`, `/reset`, `/wipe`, `/forget` and `/stats` in the same FreeRTOS task as the scripts. Thus a command waits until the current run of a background task ends.
+
+### Safe mode
+
+In safe mode, the boot scripts do not run. The files stay available, thus you or the model can correct them. The firmware goes into safe mode in these conditions:
+
+- The last start stopped while the boot scripts ran.
+- The last reset occurred while a background task ran. A boot script usually starts such a task. Without safe mode, the task runs again and the reset occurs again.
+- The firmware crashed three times in sequence, each time less than 60 seconds after the start.
+
+`/status` shows `safe=1`. The subsequent reset tries the boot scripts again.
+
+## Conversation through Bluetooth
+
+The firmware is a Bluetooth LE peripheral with one service. The service operates as a serial cable: the other device writes bytes to the board and receives bytes from the board. The service uses the UUIDs of the Nordic UART Service (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`). Thus a serial terminal application of a telephone can use it. We did not test this.
+
+The firmware processes the lines from Bluetooth in the same way as the lines from the USB port. The output goes to the USB port and to Bluetooth. The name of the board is `lain-<last 4 digits of its address>`, for example `lain-7ee0`.
+
+### Bluetooth security
+
+- The link must be encrypted and authenticated. The firmware accepts only LE Secure Connections pairing with a 6-digit code. It does not accept pairing without a code, and it does not accept the older pairing methods.
+- The firmware makes a new random code for each pairing. It shows the code only on the USB port. Thus the first pairing of a device is possible only with the USB port.
+- The keys of a paired device stay in flash (NVS). The device connects again without a code, also after a reset.
+- After five failed pairings, the firmware does not accept new pairings. Send `/ble pair` on the USB port to accept them again. Paired devices can continue to connect.
+- A paired device cannot do a new pairing. Send `/ble forget` on the USB port first.
+- The firmware closes a connection that is not authenticated in 30 seconds. There can be one connection.
+- The `/ble` commands that change something operate on the USB port only.
+
+### Bluetooth and Wi-Fi
+
+Wi-Fi and Bluetooth use the same radio. A connection interval of 7.5 ms to 15 ms stops Wi-Fi almost fully. Thus the firmware asks the other device each second for an interval of 50 ms to 100 ms, until the interval is slow. The firmware advertises with an interval of 250 ms.
+
+The Bluetooth stack uses internal RAM, which is small on this board. The configuration decreases this use: the code of the controller runs from flash, and the controller has no scanner and no central role.
+
+| Condition | Free internal RAM |
+|---|---|
+| Firmware 0.4, no Bluetooth, idle | 110 KB |
+| Firmware 0.5, default Bluetooth configuration, idle | 40 KB |
+| Firmware 0.5, final configuration, idle | 65 KB |
+| Firmware 0.5, final configuration, minimum during a conversation | 43 KB |
+
+### The bridge
+
+Use the bridge when your computer has no Bluetooth LE. `firmware/blebridge` is the firmware for a second ESP32-S3 board. Connect the native USB port of that board to the computer. The bridge finds a board with the esp-lain firmware, connects to it, and moves the bytes between its USB serial port and Bluetooth.
+
+```sh
+cd firmware/blebridge
+idf.py build
+python -m esptool --chip esp32s3 -p <port> write_flash 0x10000 build/lain_blebridge.bin   # the application only
+python tools/chat.py --ble --port <port of the bridge> "your message"
+```
+
+With `--ble`, `tools/chat.py` waits for the link. For the first connection it asks for the pairing code. Read the code on the USB port of the esp-lain board (`[lain] bluetooth: pairing code ...`), or give it with `--passkey`. All other functions of `tools/chat.py` operate as on the USB port.
+
+If the link goes down during a turn, the board continues and the bridge connects again. `tools/chat.py` waits for the end of the turn. The output that the board sends while the link is down is lost.
+
+A line that starts with `@` is a command for the bridge. `tools/chat.py` uses these commands:
+
+| Command | Function |
+|---|---|
+| `@status`, `@ping` | Show the status of the bridge and the link. Make sure that the bridge answers. |
+| `@scan` | Starts the search for the board again after `@hold`. |
+| `@passkey <code>` | Gives the pairing code. |
+| `@unpair` | Deletes the keys in the bridge (`tools/chat.py --ble --unpair`). |
+| `@drop`, `@reboot` | Close the connection. Start the bridge again. |
+| `@test_noauth`, `@test_itvl <n>` | Tests of the security and of the connection interval of the board. |
+
+The bridge stops (`@hold`) after a failed pairing, because the board counts failed pairings. If the link only breaks, the bridge searches for the board again.
+
+If the keys of the two boards are different, the link breaks each time (`ble_end=0x23d` in `/ble`). Delete the pairing on the two boards (`/ble forget` and `--unpair`), then pair again.
+
+The key store of ESP-IDF v5.3.2 has a defect. If a device that has an entry in the store does a new pairing, the new keys go to RAM only. After a reset, the old keys come back. Thus the bridge deletes its old entry before a new pairing. For the same reason, the board does not accept a new pairing from a device that is paired.
+
+## A board on a different computer
+
+You can connect the board to a different Linux computer that you can get access to with SSH. `python3` and `pyserial` are necessary on that computer. The credential files stay on your computer.
+
+```sh
+tools/flash_remote.sh user@host [port] [application file]   # writes the application only; stop relay.py first
+scp tools/relay.py user@host:/tmp/
+ssh -L 15556:127.0.0.1:5556 user@host python3 -u /tmp/relay.py /dev/serial/by-id/<port> 5556
+python tools/chat.py --port socket://127.0.0.1:15556 "your message"     # in a second terminal
+```
+
+`tools/relay.py` copies bytes between the serial port and a TCP port on `127.0.0.1`. It does not store data. The SSH tunnel is the only connection to it. `tools/flash_remote.sh` removes its copy of the application file from the other computer when it stops.
+
+## The script language: sal
+
+`sal` is a subset of the Lua 5.4 syntax. This project has its own implementation. It does not use code from the Lua project.
+
+- The source is C99 and has no platform dependencies.
+- The compiler makes bytecode in one pass. A stack-based virtual machine runs the bytecode.
+- Numbers are 64-bit integers or double-precision floats, as in Lua 5.4.
+- The garbage collector is mark-and-sweep. It does not move objects.
+
+### Sandbox
+
+The host program sets these limits. A script cannot catch a limit error with `pcall`.
+
+- Instruction budget: `sal_setbudget()`.
+- Memory limit: `mem_limit` in `sal_Config`.
+- Abort from a hook: `sal_sethook()` and `sal_abort()`.
+
+These limits cause a usual error. `pcall` can catch it.
+
+- Call depth: 128 script frames (default).
+- Value stack: 2048 slots (default).
+- Pattern matching: 1,000,000 steps for each library call.
+
+### Differences from Lua 5.4
+
+These features are not available:
+
+- Metatables and metamethods.
+- Coroutines.
+- `goto` and labels.
+- The `<const>` and `<close>` attributes.
+- The `io`, `os`, `debug`, `utf8` and `coroutine` libraries, `require`, and `xpcall`.
+- Automatic conversion of strings to numbers in arithmetic.
+- Tail-call optimization.
+
+These behaviors are different:
+
+- `#t` is the length of the array part of the table.
+- `error` always adds the position of the script function that is running.
+- The compiler has these limits: 200 local variables and 60 upvalues in one function, 250 arguments in one call, and 100 nesting levels.
+
+String patterns obey the Lua 5.4 rules. These behaviors are different:
+
+- The instruction budget cannot stop a pattern match, thus the match has its own limits. One call of a library function can do a maximum of 1,000,000 match steps (`SAL_PATTERN_MAXSTEPS`). A match can have a maximum of 200 backtrack points at one time (`SAL_PATTERN_MAXDEPTH`). Above these limits, the function gives the error `pattern too complex`. `pcall` can catch this error.
+- A pattern that backtracks much gets to the step limit on a short string. For example, `x.*y` gets to the limit on a string of 800 `x` characters that has no `y`.
+- A pattern can have a maximum of 32 captures. Above this limit, the function gives the error `too many captures`.
+- The character classes (`%a`, `%d` and the others) use ASCII only. The bytes 128 to 255 are not in a class. They are in each complement class (`%A`, `%D` and the others).
+- `string.gmatch` returns three values: an iterator function, a state table, and `nil`. A `for ... in` loop uses these values correctly. A direct call of the iterator function must have the state table as its argument.
+- An unfinished capture gives an error each time the pattern matches. In Lua, `string.gsub` gives this error only when the replacement uses the capture.
+- In a set, the character after the `-` of a range is always the end of the range. Thus `[a-%]` is the range from `a` to `%`. Lua does not define such sets.
+- Some error messages are different from Lua. Each error in the syntax of a pattern starts with `malformed pattern`.
+
+### Libraries
+
+- Basic functions: `print`, `type`, `tostring`, `tonumber`, `pairs`, `ipairs`, `next`, `select`, `error`, `assert`, `pcall`, `load`, `rawget`, `rawset`, `rawequal`, `rawlen`, `collectgarbage`, `unpack`.
+- `string`: `len`, `sub`, `byte`, `char`, `rep`, `upper`, `lower`, `reverse`, `format`, `find`, `match`, `gmatch`, `gsub`. The last four functions use Lua 5.4 patterns. `find` also does a plain text search when its fourth argument is `true`.
+- `table`: `insert`, `remove`, `concat`, `unpack`, `pack`, `sort`.
+- `math`: `floor`, `ceil`, `abs`, `max`, `min`, `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log`, `fmod`, `tointeger`, `type`, `random`, `randomseed`, `pi`, `huge`, `maxinteger`, `mininteger`.
+
+## Build and test on the host computer
+
+```sh
+cd host
+make            # makes build/sal
+make test       # runs all the tests
+./build/sal [-i instructions] [-m bytes] [-g] file.lua
+```
+
+`make test` does these checks:
+
+1. It runs each script test three times: usual, with a garbage collection before each instruction (`-g`), and with the address and undefined-behavior sanitizers.
+2. It runs the limit tests and the error tests, and compares the exit code and the error message.
+3. It runs the C interface test. This test makes each memory allocation fail in turn. It makes sure that there is no crash and no memory leak.
+4. It runs the harness test (`tests/agent_test.c`). This test uses a simulated network connection. It does not connect to the API.
+
+The harness can also run on the host computer with the real API:
+
+```sh
+cd host
+make build/agent
+./build/agent [-k keyfile] [-m model] [-e effort] [-c cap_dollars] [message ...]
+```
+
+The default key file is `secret/claude_api.txt`. Each request costs money.
+
+## Test of the interpreter on the board
+
+`firmware/saltest` is an ESP-IDF v5.3.2 project. It contains the interpreter and the same script tests. It runs all the tests again each 5 seconds and writes the results to the USB serial port.
+
+```sh
+cd firmware/saltest
+idf.py build
+python -m esptool --chip esp32s3 -p <port> write_flash 0x10000 build/saltest.bin
+```
+
+This command writes only the application partition. The project uses the single-application partition table (`0x10000`, 1.5 MB).
+
+Results on the board (240 MHz, interpreter memory in PSRAM, `-Os`):
+
+| Item | Result |
+|---|---|
+| Script tests and sandbox tests | 17 of 17 satisfactory |
+| Speed | Approximately 2.7 million bytecode instructions each second |
+| `fib(24)` | 0.69 s |
+| C stack used (compiler at 100 nesting levels) | Approximately 32 KB. The test task has a 48 KB stack. |
+| Memory after all tests | 0 bytes not released |
+
+## Test results on the board
+
+We did all the tests on 2026-12-07 with the real API. A short turn with one script cost approximately 0.02 dollars.
+
+Hardware functions and files (firmware 0.2):
+
+| Item | Result |
+|---|---|
+| Files: write, append, read with offset, rename, remove, 100 KB file | Satisfactory. 100 KB: write 0.9 s, read 0.08 s. |
+| Boot scripts: sequence, error, time limit | Satisfactory |
+| Safe mode after a reset during a boot script | Satisfactory |
+| Registers: read, write with mask, ranges that are not accepted | Satisfactory |
+| ADC, PWM (1 kHz and 20 MHz), microsecond delay | Satisfactory |
+| I2C: the script found the OV2640 camera at `0x30` and read its product ID `0x26` | Satisfactory |
+| TCP: HTTP request to a public server, timeout, time limit of the script | Satisfactory |
+| WS2812 | The function gives no error. The LED was not examined. |
+| The model wrote a driver for the camera identity, stored it, and used it after a reset in a new conversation | Satisfactory |
+
+Memory of the model and reset record (firmware 0.3):
+
+| Item | Result |
+|---|---|
+| The model writes memory entries without a request to do so | Satisfactory |
+| A new conversation after a reset: the model gives the entries from the index and runs no script | Satisfactory |
+| The model does not call `help()` for the list of functions | Satisfactory |
+| Reset record: `/reboot` while a script runs, and a script that resets the chip | Satisfactory. The model gave the reason and the text of the script. |
+| Index longer than 2048 bytes (3480 bytes) | Satisfactory. The model saw 35 complete lines and the remark of the firmware. |
+| `/wipe` deletes the memory files only | Satisfactory |
+
+Background tasks (firmware 0.4):
+
+| Item | Result |
+|---|---|
+| A 100 ms task while the board is idle, 3.5 seconds | Satisfactory. Each interval was 100 ms. |
+| A task with an error, and a task that runs longer than its limit | Satisfactory. The firmware removed the two tasks. The other tasks continued. |
+| `/stop` while a task is in an 8 second `sleep` | Satisfactory. The firmware removed that task only. |
+| A boot script starts a task | Satisfactory |
+| A task resets the chip | Satisfactory. The subsequent start was in safe mode. The start after that was usual. |
+| The model makes a task that records the Wi-Fi signal each second | Satisfactory. The task continued between the requests. |
+| Intervals of that 1 second task during the conversation | 990 to 1010 ms. Two times a run was approximately 0.75 s late while the board opened a connection. |
+
+Bluetooth (firmware 0.5, bridge 0.1). The two boards were 10 cm apart. The connection interval was 100 ms.
+
+| Item | Result |
+|---|---|
+| Wi-Fi credentials, API key and a conversation with tool calls through Bluetooth | Satisfactory |
+| 360 lines (27 KB) of script output through Bluetooth | Satisfactory. All lines were correct. |
+| A line of 3600 bytes to the board | Satisfactory. The line took 3.2 seconds. |
+| Ctrl-C through Bluetooth | Satisfactory. The script stopped in 0.2 seconds. |
+| Pairing with the correct code, and with an incorrect code | Satisfactory. Each pairing had a different code. The code did not go to Bluetooth. |
+| Five incorrect codes, then a new pairing | Satisfactory. The board did not accept the pairing until `/ble pair`. |
+| A write to the board without encryption | Satisfactory. The board did not accept the write, sent no output, and closed the connection after 30 seconds. |
+| A new pairing from a device that is paired | Satisfactory. The board did not accept it. |
+| `/ble forget` through Bluetooth | Satisfactory. The board did not accept the command. |
+| Reset of the board, reset of the bridge | Satisfactory. The link was encrypted again after 6 seconds, without a code. |
+| The bridge changes the interval to 15 ms | Satisfactory. The interval was 100 ms again after 1 second. |
+| 36 file writes and 36 file removals in 8 seconds during a connection | Satisfactory. The link stayed. |
+| The link breaks during the output of a script, and during a turn | Satisfactory. The board continued. The bridge connected again. |
+| A 200 ms background task during a conversation through Bluetooth | Intervals of 190 ms and more. One interval was 1.5 seconds while the board opened a connection to the API. |
+
+## Limits
+
+- The conversation is in RAM only. Only the files in flash stay after a reset.
+- A background task starts on a time only. There is no start on a GPIO event.
+- The firmware has no camera driver and no microSD driver.
+- The `tcp` functions for scripts have no TLS.
+- There can be one Bluetooth connection.
+- Input through Bluetooth is slow: a line of 3600 bytes takes approximately 3 seconds.
+- If the radio link is very slow, the firmware drops output after 2 seconds and reports the number of lost bytes.
+
+We did not test these items:
+
+- A telephone as the Bluetooth device.
+- The behavior with a very slow radio link.
+- The stop of the bridge after three failures with stored keys.
+
+## Directories
+
+| Directory | Contents |
+|---|---|
+| `components/sal/` | The interpreter. `include/sal.h` is the interface for the host program. |
+| `components/agent/` | The harness. `include/agent.h` is the interface for the platform. |
+| `firmware/agent/` | The agent firmware for the board. |
+| `firmware/blebridge/` | The bridge firmware for a second board: USB serial port to Bluetooth LE. |
+| `firmware/saltest/` | The test firmware for the interpreter. |
+| `host/` | The `sal` and `agent` command-line programs and the `Makefile` for the host computer. |
+| `tests/` | The script tests (`*.lua`), the C interface test, the harness test, and `run.sh`. |
+| `tools/chat.py` | The program on the host computer that sends the credentials, shows the conversation and runs scripts. |
+| `tools/relay.py` | The relay between a serial port and a TCP port, for a board on a different computer. |
+| `tools/flash_remote.sh` | Writes the firmware to a board on a different computer through SSH. |
+| `wifi.example.txt` | An example of the Wi-Fi file. |
+| `secret/` | Credentials. Git ignores this directory. |
+
+## License
+
+MIT. Refer to the file `LICENSE`.

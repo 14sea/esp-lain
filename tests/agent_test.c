@@ -1,0 +1,818 @@
+/* Offline test of the harness: a fake transport replays HTTP responses written in advance. No network, no cost.
+ * Checks: the request body is valid JSON and its length matches Content-Length; the history is sent again unchanged (the prefix is byte-identical);
+ *     chunked encoding and SSE decode under any split; the rules for the tool loop, retry, compaction and deleting messages;
+ *     the system prompt of a conversation (function list, session text of the platform), harness notes, script marks;
+ *     background tasks. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../components/agent/src/ag_int.h"
+
+static int checks, failures;
+#define CHECK(c) \
+    do { \
+        checks++; \
+        if (!(c)) { \
+            failures++; \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+        } \
+    } while (0)
+
+/* ---- Fake transport ---- */
+#define MAX_REQ 8
+static struct {
+    const char *responses[MAX_REQ];     /* each open uses the next one */
+    int nresp, next;
+    char *req[MAX_REQ];                 /* the raw text of the received request */
+    size_t reqlen[MAX_REQ];
+    const char *cur;
+    size_t curlen, pos;
+    size_t step;                        /* the most bytes each read gives */
+    int opens, slept_ms;
+    int64_t clock;
+} net;
+
+static int t_open(void *ud, const char *host, int port)
+{
+    (void)ud;
+    if (strcmp(host, "api.anthropic.com") != 0 || port != 443 || net.next >= net.nresp)
+        return -1;
+    net.cur = net.responses[net.next];
+    net.curlen = strlen(net.cur);
+    net.pos = 0;
+    net.opens++;
+    return 0;
+}
+static int t_write(void *ud, const void *data, size_t len)
+{
+    int i = net.next;
+    (void)ud;
+    net.req[i] = realloc(net.req[i], net.reqlen[i] + len + 1);
+    memcpy(net.req[i] + net.reqlen[i], data, len);
+    net.reqlen[i] += len;
+    net.req[i][net.reqlen[i]] = 0;
+    return 0;
+}
+static ag_Agent *read_agent;     /* not NULL: the transport runs the background tasks while it "waits", as a platform does */
+static int t_read(void *ud, void *buf, size_t cap)
+{
+    size_t n = net.curlen - net.pos;
+    (void)ud;
+    if (read_agent) {
+        net.clock += 40;
+        ag_tasks_run(read_agent);
+    }
+    if (n > cap)
+        n = cap;
+    if (n > net.step)
+        n = net.step;
+    memcpy(buf, net.cur + net.pos, n);
+    net.pos += n;
+    return (int)n;
+}
+static void t_close(void *ud)
+{
+    (void)ud;
+    net.next++;
+}
+static int64_t t_now(void *ud)
+{
+    (void)ud;
+    return net.clock += 7;
+}
+static void t_sleep(void *ud, int ms)
+{
+    (void)ud;
+    net.slept_ms += ms;
+    net.clock += ms;
+}
+
+static char events[8192];
+static void on_event(void *ud, int ev, const char *s, size_t n)
+{
+    static const char *names[] = {"TEXT", "TEXT_END", "THINK", "THINK_END", "CODE", "RESULT", "STATUS", "ERROR"};
+    size_t l = strlen(events);
+    (void)ud;
+    snprintf(events + l, sizeof events - l, "<%s:%.*s>", names[ev], (int)n, s);
+}
+
+/* ---- Generate responses ---- */
+static char *chunked(const char *body, size_t piece)
+{
+    size_t n = strlen(body), i = 0;
+    char *out = malloc(n * 3 + 512), *p = out;
+    p += sprintf(p, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+    while (i < n) {
+        size_t k = n - i < piece ? n - i : piece;
+        p += sprintf(p, "%lx\r\n", (unsigned long)k);
+        memcpy(p, body + i, k);
+        p += k;
+        p += sprintf(p, "\r\n");
+        i += k;
+    }
+    sprintf(p, "0\r\n\r\n");
+    return out;
+}
+
+#define EV(type, json) "event: " type "\ndata: " json "\n\n"
+static const char SSE_TOOL[] =
+    EV("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\",\"input_transformations\":[],"
+                        "\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":500,\"output_tokens\":1}}}")
+    EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}")
+    EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Add \\\"1+1\\\"\"}}")
+    EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG+/=abc\"}}")
+    EV("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}")
+    EV("ping", "{\"type\":\"ping\"}")
+    EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+    EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\u4f60\\u597d \\ud83d\\ude00\\n\"}}")
+    EV("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":1}")
+    EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"run\",\"input\":{}}}")
+    EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"code\\\": \\\"g = (g or 0) + 1\\\\npri\"}}")
+    EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"nt(1+1)\\\\nreturn 'x', g\\\"}\"}}")
+    EV("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":2}")
+    EV("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":40}}")
+    EV("message_stop", "{\"type\":\"message_stop\"}");
+
+#define SSE_TEXT(text, in, out) \
+    EV("message_start", "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":" #in ",\"output_tokens\":1}}}") \
+    EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}") \
+    EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" text "\"}}") \
+    EV("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}") \
+    EV("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":" #out "}}") \
+    EV("message_stop", "{\"type\":\"message_stop\"}")
+
+#define SSE_RUN(code_json, in) \
+    EV("message_start", "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":" #in ",\"output_tokens\":1}}}") \
+    EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_x\",\"name\":\"run\",\"input\":{}}}") \
+    EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":" code_json "}}") \
+    EV("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}") \
+    EV("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}") \
+    EV("message_stop", "{\"type\":\"message_stop\"}")
+
+static void net_reset(size_t step)
+{
+    int i;
+    for (i = 0; i < MAX_REQ; i++) {
+        free(net.req[i]);
+        net.req[i] = NULL;
+        net.reqlen[i] = 0;
+    }
+    net.nresp = net.next = net.opens = net.slept_ms = 0;
+    net.step = step;
+    events[0] = 0;
+}
+static void net_add(const char *resp)
+{
+    net.responses[net.nresp++] = resp;
+}
+
+static size_t result_limit = 300;
+
+static ag_Agent *open_agent(void)
+{
+    ag_Config c;
+    memset(&c, 0, sizeof c);
+    c.transport.open = t_open;
+    c.transport.write = t_write;
+    c.transport.read = t_read;
+    c.transport.close = t_close;
+    c.event = on_event;
+    c.now_ms = t_now;
+    c.sleep_ms = t_sleep;
+    c.api_key = "sk-test-KEY";
+    c.platform = "test rig with a \"quoted\" name.";
+    c.result_limit = result_limit;
+    return ag_open(&c);
+}
+
+/* raw request -> request body; also check Content-Length */
+static const char *body_of(int i, size_t *len)
+{
+    const char *sep = net.req[i] ? strstr(net.req[i], "\r\n\r\n") : NULL, *cl;
+    if (!sep) {
+        *len = 0;
+        return "";
+    }
+    *len = net.reqlen[i] - (size_t)(sep + 4 - net.req[i]);
+    cl = strstr(net.req[i], "Content-Length: ");
+    CHECK(cl && cl < sep && (size_t)atol(cl + 16) == *len);
+    return sep + 4;
+}
+
+/* text range of the messages array in the request body */
+static const char *messages_of(int i, size_t *len)
+{
+    size_t bl;
+    const char *b = body_of(i, &bl), *v = NULL, *ve = NULL, *e;
+    CHECK(agj_skip(b, b + bl, &e) == 0 && e == b + bl);     /* the whole request body is one valid JSON value */
+    CHECK(agj_get(b, b + bl, "messages", &v, &ve));
+    *len = v ? (size_t)(ve - v) : 0;
+    return v;
+}
+
+static void test_json(void)
+{
+    ag_Agent *A = open_agent();
+    ag_Buf b, d;
+    const char *v, *ve, *e;
+    static const char raw[] = "a\"b\\c\n\t\x01 \xe4\xbd\xa0 \xff \xed\xa0\x80 \xf0\x9f\x98\x80 end";
+    static const char doc[] = " {\"a\": {\"b\": [1, 2.5e3, true, null, \"x\\ny\"], \"c\": -42}, \"s\": \"\\ud83d\\ude00\\u00e9\\ud800z\", \"e\": {}} ";
+    CHECK(A != NULL);
+    agb_init(&b, A);
+    agb_init(&d, A);
+    agb_putjstr(&b, raw, sizeof raw - 1);
+    CHECK(agj_skip(b.p, b.p + b.len, &e) == 0 && e == b.p + b.len);
+    CHECK(agj_str(&d, b.p, b.p + b.len) == 0);
+    /* the valid parts come back unchanged; \xff and the three bytes of the surrogate range each become one U+FFFD */
+    CHECK(d.len > 10 && memcmp(d.p, "a\"b\\c\n\t\x01 \xe4\xbd\xa0 \xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd \xf0\x9f\x98\x80 end", d.len) == 0);
+    CHECK(agj_skip(doc, doc + sizeof doc - 1, &e) == 0);
+    CHECK(agj_path(doc, doc + sizeof doc - 1, "a.c", &v, &ve) && agj_int(v, ve, 0) == -42);
+    CHECK(agj_path(doc, doc + sizeof doc - 1, "a.b", &v, &ve) && *v == '[');
+    v = agj_first(v, ve);
+    CHECK(v && agj_int(v, v + 1, 0) == 1);
+    v = agj_next(v, ve);
+    CHECK(v && agj_int(v, v + 5, 7) == 7);      /* 2.5e3 is not an integer -> default value */
+    v = agj_next(agj_next(agj_next(v, ve), ve), ve);
+    CHECK(v && *v == '"' && agj_next(v, ve) == NULL);
+    agb_reset(&d);
+    CHECK(agj_get(doc, doc + sizeof doc - 1, "s", &v, &ve) && agj_str(&d, v, ve) == 0);
+    CHECK(d.len == 4 + 2 + 3 + 1 && memcmp(d.p, "\xf0\x9f\x98\x80\xc3\xa9\xef\xbf\xbdz", d.len) == 0);
+    CHECK(!agj_get(doc, doc + sizeof doc - 1, "zz", &v, &ve));
+    CHECK(agj_skip("{\"a\":}", "{\"a\":}" + 6, &e) < 0);
+    CHECK(agj_skip("[1,2", "[1,2" + 4, &e) < 0);
+    CHECK(agj_skip("\"abc", "\"abc" + 4, &e) < 0);
+    CHECK(agj_skip("\"a\\x\"", "\"a\\x\"" + 5, &e) < 0);
+    CHECK(agj_skip("01", "01" + 2, &e) == 0 && *e == '1');  /* leading zero: it eats only the 0 */
+    agb_free(&b);
+    agb_free(&d);
+    ag_close(A);
+}
+
+static void test_tool_loop(size_t step, size_t piece)
+{
+    ag_Agent *A = open_agent();
+    char *r1 = chunked(SSE_TOOL, piece), *r2 = chunked(SSE_TEXT("done", 1600, 5), piece), *r3 = chunked(SSE_TEXT("again", 1700, 3), piece);
+    const char *m1, *m2, *m3;
+    size_t l1, l2, l3;
+    ag_Stats st;
+
+    net_reset(step);
+    net_add(r1);
+    net_add(r2);
+    net_add(r3);
+    CHECK(A != NULL);
+    CHECK(ag_turn(A, "say \"hi\"\n", 9) == 0);
+    CHECK(net.opens == 2);
+    /* header */
+    CHECK(strncmp(net.req[0], "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\n", 53) == 0);
+    CHECK(strstr(net.req[0], "\r\nx-api-key: sk-test-KEY\r\n\r\n") != NULL);
+    CHECK(strstr(net.req[0], "\r\nanthropic-version: 2026-10-21\r\n") != NULL);
+    CHECK(strstr(net.req[0], "thinking-binding-controls-2026-08-01") != NULL);
+    m1 = messages_of(0, &l1);
+    m2 = messages_of(1, &l2);
+    CHECK(strstr(m1, "sk-test-KEY") == NULL);       /* the key is only in the header */
+    CHECK(l1 == strlen("[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"say \\\"hi\\\"\\n\"}]}]") &&
+          memcmp(m1, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"say \\\"hi\\\"\\n\"}]}]", l1) == 0);
+    /* the start of the second request is byte-identical to the first (only the later messages are added) */
+    CHECK(l2 > l1 && memcmp(m1, m2, l1 - 1) == 0 && m2[l1 - 1] == ',');
+    /* the thinking block is sent back unchanged with its signature; the Unicode escapes of the text block are decoded and sent back as UTF-8 */
+    CHECK(strstr(m2, "{\"type\":\"thinking\",\"thinking\":\"Add \\\"1+1\\\"\",\"signature\":\"SIG+/=abc\"}") != NULL);
+    CHECK(strstr(m2, "{\"type\":\"text\",\"text\":\"\xe4\xbd\xa0\xe5\xa5\xbd \xf0\x9f\x98\x80\\n\"}") != NULL);
+    CHECK(strstr(m2, "{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"run\",\"input\":{\"code\": \"g = (g or 0) + 1\\nprint(1+1)\\nreturn 'x', g\"}}") != NULL);
+    CHECK(strstr(m2, "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_01\",\"content\":\"2\\n=> x\\t1\"},{\"type\":\"text\",\"text\":\"[harness] request 1 | context 1.5k tokens") != NULL);
+    CHECK(strstr(events, "<THINK:Add \"1+1\">") != NULL || step < 64);    /* with a small step the delta is split, so check only with a large step */
+    CHECK(strstr(events, "<CODE:g = (g or 0) + 1\nprint(1+1)\nreturn 'x', g><RESULT:2\n=> x\t1>") != NULL);
+    CHECK(strstr(events, "<ERROR") == NULL);
+    ag_stats(A, &st);
+    CHECK(st.requests == 2 && st.messages == 4);
+    CHECK(st.in_tokens == 2600 && st.out_tokens == 45 && st.cache_write_tokens == 500);
+    /* 1000×4000 + 500×5000 + 40×20000 + 1600×4000 + 5×20000 nano-dollars */
+    CHECK(st.spent_nusd == 4000000 + 2500000 + 800000 + 6400000 + 100000);
+    CHECK(st.context_tokens == 1605);
+
+    /* next sentence: it carries the metering line of the last request; the global variable g is still there */
+    CHECK(ag_turn(A, "more", 4) == 0);
+    m3 = messages_of(2, &l3);
+    CHECK(l3 > l2 && memcmp(m2, m3, l2 - 1) == 0);
+    CHECK(strstr(m3, "{\"type\":\"text\",\"text\":\"more\"},{\"type\":\"text\",\"text\":\"[harness] request 2 |") != NULL);
+    ag_close(A);
+    free(r1);
+    free(r2);
+    free(r3);
+}
+
+/* The API report dropped the thinking block: later requests no longer carry it */
+static void test_dropped(void)
+{
+    ag_Agent *A = open_agent();
+    char *r1 = chunked(SSE_TOOL, 200);
+    static const char R2[] =
+        "HTTP/1.1 200 OK\r\n\r\n"
+        EV("message_start", "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9},\"input_transformations\":["
+                            "{\"type\":\"thinking_dropped\",\"path\":\"messages.1.content.0\",\"reason\":\"prefix_binding_mismatch\"},"
+                            "{\"type\":\"something_new\",\"path\":\"messages.0.content.0\"}]}}")
+        EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}")
+        EV("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}")
+        EV("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}")
+        EV("message_stop", "{\"type\":\"message_stop\"}");
+    char *r3 = chunked(SSE_TEXT("three", 10, 2), 80);
+    const char *m;
+    size_t l;
+    ag_Stats st;
+    net_reset(4096);
+    net_add(r1);
+    net_add(R2);
+    net_add(r3);
+    CHECK(A != NULL && ag_turn(A, "a", 1) == 0);
+    m = messages_of(1, &l);
+    CHECK(strstr(m, "SIG+/=abc") != NULL);
+    CHECK(strstr(events, "<STATUS:the API discarded 1 earlier thinking block(s)") != NULL && strstr(events, "<TEXT:ok>") != NULL);
+    CHECK(ag_turn(A, "b", 1) == 0);
+    m = messages_of(2, &l);
+    CHECK(strstr(m, "SIG+/=abc") == NULL && strstr(m, "\"thinking\"") == NULL);
+    CHECK(strstr(m, "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"\xe4\xbd\xa0\xe5\xa5\xbd") != NULL);
+    CHECK(strstr(m, "\"type\":\"tool_use\",\"id\":\"toolu_01\"") != NULL);
+    ag_stats(A, &st);
+    CHECK(st.thinking_dropped == 1 && st.messages == 6);
+    ag_close(A);
+    free(r1);
+    free(r3);
+}
+
+static void test_errors(void)
+{
+    ag_Agent *A = open_agent();
+    char *ok = chunked(SSE_TEXT("fine", 10, 2), 50);
+    char *bad_input = chunked(SSE_RUN("\"{\\\"code\\\": \\\"print(1\"", 10), 64);     /* half a JSON */
+    char *cut = chunked(SSE_TEXT("partial", 10, 2), 64);
+    static const char overloaded[] = "HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nretry-after: 3\r\nContent-Length: 75\r\n\r\n"
+                                     "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}";
+    static const char unauthorized[] = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n"
+                                       "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}";
+    static const char midstream[] = "HTTP/1.1 200 OK\r\n\r\n"
+                                    EV("message_start", "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}")
+                                    EV("error", "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}");
+    size_t l;
+    const char *m;
+    ag_Stats st;
+
+    CHECK(A != NULL);
+    CHECK(strlen(strstr(overloaded, "\r\n\r\n") + 4) == 75);
+    /* 529 -> wait for retry-after -> success */
+    net_reset(4096);
+    net_add(overloaded);
+    net_add(ok);
+    CHECK(ag_turn(A, "q1", 2) == 0);
+    CHECK(net.opens == 2 && net.slept_ms > 2000 && net.slept_ms <= 3000);    /* the wait is in steps; the test clock also moves at each reading */
+    CHECK(strstr(events, "<STATUS:request failed (HTTP 529 overloaded_error: Overloaded); retrying in 3 s>") != NULL);
+    CHECK(strstr(events, "<TEXT:fine>") != NULL);
+
+    /* 401 is not retried; the failed sentence does not stay in the context */
+    net_reset(4096);
+    net_add(unauthorized);
+    CHECK(ag_turn(A, "q2", 2) < 0);
+    CHECK(net.opens == 1 && strstr(events, "<ERROR:HTTP 401 authentication_error: invalid x-api-key>") != NULL);
+    ag_stats(A, &st);
+    CHECK(st.messages == 2);
+
+    /* error in the middle of the stream, truncated response: both are retried */
+    cut[strlen(cut) - 40] = 0;
+    net_reset(4096);
+    net_add(midstream);
+    net_add(cut);
+    net_add(ok);
+    CHECK(ag_turn(A, "q3", 2) == 0);
+    CHECK(net.opens == 3 && strstr(events, "retrying") != NULL);
+    ag_stats(A, &st);
+    CHECK(st.messages == 4 && st.requests == 2);
+
+    /* the tool input is not complete JSON: do not run it, return an error result, record an empty object in the history */
+    net_reset(4096);
+    net_add(bad_input);
+    net_add(ok);
+    CHECK(ag_turn(A, "q4", 2) == 0);
+    m = messages_of(1, &l);
+    CHECK(strstr(m, "\"name\":\"run\",\"input\":{}}") != NULL);
+    CHECK(strstr(m, "\"content\":\"not run: the tool input was not valid JSON") != NULL && strstr(m, "\"is_error\":true") != NULL);
+
+    /* cannot connect */
+    net_reset(4096);
+    CHECK(ag_turn(A, "q5", 2) < 0);
+    CHECK(strstr(events, "<ERROR:cannot connect to api.anthropic.com>") != NULL);
+    ag_close(A);
+    free(ok);
+    free(bad_input);
+    free(cut);
+}
+
+static void test_context(void)
+{
+    ag_Agent *A = (result_limit = 1200, open_agent());
+    char *t1 = chunked(SSE_TEXT("one", 10, 2), 80), *t2 = chunked(SSE_TEXT("two", 10, 2), 80);
+    /* the script looks at and edits the context by itself */
+    char *drop = chunked(SSE_RUN("\"{\\\"code\\\": \\\"local n = ctx.count() local ok1, e1 = pcall(ctx.drop, 1, 1) local ok2, e2 = pcall(ctx.drop, n) "
+                                 "local left = ctx.drop(1, 2) print(n, ok1, ok2, left) print(e1) print(e2) print(ctx.list())\\\"}\"", 30), 80);
+    char *big = chunked(SSE_RUN("\"{\\\"code\\\": \\\"for i = 1, 100 do print(i, 'xxxxxxxxxx') end\\\"}\"", 30), 80);
+    char *slow = chunked(SSE_RUN("\"{\\\"code\\\": \\\"local ok = pcall(function() while true do end end) print('not reached')\\\", \\\"timeout_ms\\\": 50}\"", 30), 80);
+    char *compact = chunked(SSE_RUN("\"{\\\"code\\\": \\\"ctx.compact('The person asked two things; both are done.') return 'bye'\\\"}\"", 30), 80);
+    char *t3 = chunked(SSE_TEXT("three", 10, 2), 80), *t4 = chunked(SSE_TEXT("four", 10, 2), 80), *t5 = chunked(SSE_TEXT("five", 10, 2), 80),
+         *t6 = chunked(SSE_TEXT("six", 10, 2), 80);
+    const char *m;
+    size_t l;
+    ag_Stats st;
+
+    CHECK(A != NULL);
+    net_reset(4096);
+    net_add(t1);
+    net_add(t2);
+    CHECK(ag_turn(A, "first", 5) == 0 && ag_turn(A, "second", 6) == 0);
+    net_reset(4096);
+    net_add(drop);
+    net_add(t3);
+    CHECK(ag_turn(A, "third", 5) == 0);
+    /* 6 messages before the deletion (3 questions, 2 answers, the answer in progress); deleting only #1 would start with assistant -> refused; the last cannot go; after deleting 1..2, 4 remain */
+    CHECK(strstr(events, "<RESULT:6\tfalse\tfalse\t4\n") != NULL);
+    CHECK(strstr(events, "cannot drop: the first remaining message must be a user message") != NULL);
+    CHECK(strstr(events, "cannot drop: the last message is the one you are answering now") != NULL);
+    CHECK(strstr(events, "\n1 user ") != NULL && strstr(events, "bytes: second [harness] request 1") != NULL);
+    CHECK(strstr(events, "\n4 assistant ") != NULL && strstr(events, "bytes: [run] local n = ctx.count()") != NULL);
+    m = messages_of(1, &l);
+    CHECK(strncmp(m, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"second\"}", 58) == 0);
+    ag_stats(A, &st);
+    CHECK(st.messages == 6);
+
+    /* output too long: keep the head and the tail */
+    net_reset(4096);
+    net_add(big);
+    net_add(t4);
+    CHECK(ag_turn(A, "fourth", 6) == 0);
+    CHECK(strstr(events, "<RESULT:1\txxxxxxxxxx\n2\txxxxxxxxxx\n") != NULL && strstr(events, " bytes omitted ...]\n") != NULL &&
+          strstr(events, "100\txxxxxxxxxx\n>") != NULL);
+
+    /* timeout: pcall of the script cannot catch it */
+    net_reset(4096);
+    net_add(slow);
+    net_add(t5);
+    CHECK(ag_turn(A, "fifth", 5) == 0);
+    CHECK(strstr(events, "<RESULT:stopped: time limit exceeded (50 ms)>") != NULL);
+    m = messages_of(1, &l);
+    CHECK(strstr(m, "\"content\":\"stopped: time limit exceeded (50 ms)\",\"is_error\":true}") != NULL);
+
+    /* compaction: the next request has only one message */
+    net_reset(4096);
+    net_add(compact);
+    net_add(t6);
+    CHECK(ag_turn(A, "sixth", 5) == 0);
+    CHECK(strstr(events, "<STATUS:context compacted at the model's request>") != NULL);
+    m = messages_of(1, &l);
+    CHECK(strncmp(m, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[harness] The conversation was replaced by your summary", 100) == 0);
+    CHECK(strstr(m, "The person asked two things; both are done.\\n\\n[harness] Result of the script that asked for the compaction:\\n=> bye\\n\"}") != NULL);
+    CHECK(strstr(m, "\"role\":\"assistant\"") == NULL);
+    ag_stats(A, &st);
+    CHECK(st.messages == 2);
+    ag_close(A);
+    free(t1), free(t2), free(t3), free(t4), free(t5), free(t6), free(drop), free(big), free(slow), free(compact);
+}
+
+/* ---- Session text, function list, harness note, script marks ---- */
+static int session_calls;
+static size_t session_text(void *ud, char *buf, size_t cap)
+{
+    (void)ud;
+    session_calls++;
+    return (size_t)snprintf(buf, cap, "Memory index, version %d: \"quoted\"\n- line", session_calls);
+}
+
+static char marks[512];
+static void script_mark(void *ud, const char *code, size_t len, const char *chunkname)
+{
+    size_t l = strlen(marks);
+    (void)ud;
+    if (code)
+        snprintf(marks + l, sizeof marks - l, "<%s:%.*s>", chunkname, (int)len, code);
+    else
+        snprintf(marks + l, sizeof marks - l, "<end>");
+}
+
+/* text range of the system prompt (the JSON string, with its quotes) in the request body */
+static const char *system_of(int i, size_t *len)
+{
+    size_t bl;
+    const char *b = body_of(i, &bl), *v = NULL, *ve = NULL, *t = NULL, *te = NULL;
+    CHECK(agj_get(b, b + bl, "system", &v, &ve));
+    v = v ? agj_first(v, ve) : NULL;
+    CHECK(v && agj_get(v, ve, "text", &t, &te));
+    *len = t ? (size_t)(te - t) : 0;
+    return t;
+}
+
+static void test_session(void)
+{
+    ag_Config c;
+    ag_Agent *A;
+    char *run = chunked(SSE_RUN("\"{\\\"code\\\": \\\"return 7\\\"}\"", 30), 80);
+    char *t1 = chunked(SSE_TEXT("one", 10, 2), 80), *t2 = chunked(SSE_TEXT("two", 10, 2), 80), *t3 = chunked(SSE_TEXT("three", 10, 2), 80);
+    static const char unauthorized[] = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n"
+                                       "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}";
+    const char *s1, *s2, *m;
+    char *copy;
+    size_t n1, n2, l;
+
+    memset(&c, 0, sizeof c);
+    c.transport.open = t_open;
+    c.transport.write = t_write;
+    c.transport.read = t_read;
+    c.transport.close = t_close;
+    c.event = on_event;
+    c.now_ms = t_now;
+    c.sleep_ms = t_sleep;
+    c.api_key = "sk-test-KEY";
+    c.platform = "test rig.";
+    c.session_text = session_text;
+    c.script_mark = script_mark;
+    A = ag_open(&c);
+    CHECK(A != NULL);
+    CHECK(session_calls == 0);          /* the session text is read when a conversation starts, not when the agent opens */
+
+    /* first conversation: the note goes in front of the sentence, one time; the system prompt has the function list and the session text */
+    ag_note(A, "replaced", 8);
+    ag_note(A, "the board reset \"hard\"", 22);
+    net_reset(4096);
+    net_add(run);
+    net_add(t1);
+    marks[0] = 0;
+    CHECK(ag_turn(A, "hello", 5) == 0);
+    CHECK(session_calls == 1);
+    s1 = system_of(0, &n1);
+    copy = malloc(n1 + 1);
+    memcpy(copy, s1, n1);
+    copy[n1] = 0;
+    CHECK(strstr(copy, "Device: test rig.\\n\\nYou have one tool") != NULL);
+    CHECK(strstr(copy, "for the first time:\\nhelp([name]), millis(), sleep(ms)\\nctx.list(), ctx.get(i [, limit]), ctx.count(), ") != NULL);
+    CHECK(strstr(copy, "ctx.stats()\\ntask.every(ms, fn [, name [, limit_ms]]), task.after(") != NULL);
+    CHECK(strstr(copy, "task.log([clear])\\n\\nBackground tasks: ") != NULL);
+    {
+        static const char tail[] = "Markdown.\\n\\nMemory index, version 1: \\\"quoted\\\"\\n- line\"";
+        CHECK(n1 > sizeof tail && strcmp(copy + n1 - (sizeof tail - 1), tail) == 0);
+    }
+    s2 = system_of(1, &n2);
+    CHECK(n2 == n1 && memcmp(s2, copy, n1) == 0);       /* the same bytes in each request of the conversation */
+    m = messages_of(0, &l);
+    CHECK(strncmp(m, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[harness] the board reset \\\"hard\\\"\"},"
+                     "{\"type\":\"text\",\"text\":\"hello\"}]}]", l) == 0);
+    CHECK(strcmp(marks, "<run:return 7><end>") == 0);
+
+    /* second sentence: the same system prompt (the session text is not read again), and no note */
+    net_reset(4096);
+    net_add(t2);
+    CHECK(ag_turn(A, "more", 4) == 0);
+    CHECK(session_calls == 1);
+    s2 = system_of(0, &n2);
+    CHECK(n2 == n1 && memcmp(s2, copy, n1) == 0);
+    m = messages_of(0, &l);
+    CHECK(strstr(m, "\"text\":\"more\"") != NULL && strstr(m + 100, "the board reset") == NULL);
+
+    /* a new conversation reads the session text again. A note stays when the request fails, and goes out with the next one */
+    ag_reset(A);
+    ag_note(A, "second note", 11);
+    net_reset(4096);
+    net_add(unauthorized);
+    CHECK(ag_turn(A, "x", 1) < 0);
+    net_reset(4096);
+    net_add(t3);
+    CHECK(ag_turn(A, "again", 5) == 0);
+    s2 = system_of(0, &n2);
+    {       /* built again for the failed sentence and for this one */
+        static const char tail[] = "version 3: \\\"quoted\\\"\\n- line\"";
+        CHECK(session_calls == 3 && n2 > sizeof tail && strncmp(s2 + n2 - (sizeof tail - 1), tail, sizeof tail - 1) == 0);
+    }
+    m = messages_of(0, &l);
+    CHECK(strncmp(m, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[harness] second note\"},{\"type\":\"text\",\"text\":\"again\"}]}]", l) == 0);
+    net_reset(4096);
+    net_add(t3);
+    CHECK(ag_turn(A, "last", 4) == 0);
+    m = messages_of(0, &l);
+    CHECK(strstr(m, "\"text\":\"last\"") != NULL && strstr(m + 100, "second note") == NULL);
+
+    /* ag_script_exec is marked too, with its chunk name; a note of length 0 removes the note */
+    marks[0] = 0;
+    CHECK(ag_script_exec(A, "x = 1", 5, "boot/a.lua", 1000, NULL, 0) == 0);
+    CHECK(strcmp(marks, "<boot/a.lua:x = 1><end>") == 0);
+    ag_note(A, "never sent", 10);
+    ag_note(A, "", 0);
+    net_reset(4096);
+    net_add(t1);
+    CHECK(ag_turn(A, "end", 3) == 0);
+    m = messages_of(0, &l);
+    CHECK(strstr(m, "never sent") == NULL);
+    ag_close(A);
+    free(copy);
+    free(run), free(t1), free(t2), free(t3);
+}
+
+/* ---- Background tasks ---- */
+static const char *run(ag_Agent *A, const char *code)
+{
+    static char out[2048];
+    out[0] = 0;
+    ag_script_exec(A, code, strlen(code), "t", 2000, out, sizeof out);
+    return out;
+}
+
+static void test_tasks(void)
+{
+    ag_Config c;
+    ag_Agent *A;
+    char *t1 = chunked(SSE_TEXT("one", 10, 2), 80), *t2 = chunked(SSE_TEXT("two", 10, 2), 80), *t3 = chunked(SSE_TEXT("three", 10, 2), 80);
+    char *stop = chunked(SSE_RUN("\"{\\\"code\\\": \\\"task.stop('tick') return 2\\\"}\"", 30), 80);
+    char *late = chunked(SSE_RUN("\"{\\\"code\\\": \\\"task.after(10, function() error('too late') end, 'late') sleep(200) return 1\\\"}\"", 30), 80);
+    const char *m, *o;
+    size_t l;
+    int next;
+
+    memset(&c, 0, sizeof c);
+    c.transport.open = t_open;
+    c.transport.write = t_write;
+    c.transport.read = t_read;
+    c.transport.close = t_close;
+    c.event = on_event;
+    c.now_ms = t_now;
+    c.sleep_ms = t_sleep;
+    c.api_key = "sk-test-KEY";
+    c.script_mark = script_mark;
+    A = ag_open(&c);
+    CHECK(A != NULL);
+    CHECK(ag_tasks_run(A) == -1 && ag_tasks_count(A) == 0);
+
+    /* a periodic task: not before its time; one run when it is due; missed periods are not run later */
+    CHECK(strcmp(run(A, "n = 0 return task.every(100, function() n = n + 1 print('tick', n) end, 'tick')"), "=> 1") == 0);
+    next = ag_tasks_run(A);
+    CHECK(next > 0 && next <= 100 && strcmp(run(A, "return n"), "=> 0") == 0);
+    net.clock += 150;
+    marks[0] = 0;
+    next = ag_tasks_run(A);
+    CHECK(next >= 0 && next <= 100 && strcmp(run(A, "return n"), "=> 1") == 0);    /* 0: the test clock moves at each reading */
+    CHECK(strncmp(marks, "<task:background task \"tick\"><end>", 34) == 0);     /* the platform sees which task runs */
+    net.clock += 1000;
+    ag_tasks_run(A);
+    ag_tasks_run(A);
+    CHECK(strcmp(run(A, "return n"), "=> 2") == 0);
+    /* what a task prints goes to the log, with its name; not to the result of a script */
+    CHECK(strcmp(run(A, "return task.log(true)"), "=> tick: tick\t1\ntick: tick\t2\n") == 0);
+    CHECK(strcmp(run(A, "return task.log()"), "=> ") == 0);
+    o = run(A, "return task.list()");
+    CHECK(strncmp(o, "=> 1 tick: every 100 ms, limit 1000 ms, runs 2, last run took ", 62) == 0);
+
+    /* a script without sleep() keeps the tasks waiting; sleep() lets them run */
+    CHECK(strcmp(run(A, "n = 0 local t = millis() while millis() - t < 400 do end return n"), "=> 0") == 0);
+    CHECK(strcmp(run(A, "n = 0 sleep(450) return n >= 3 and n <= 5"), "=> true") == 0);
+
+    /* a one-time task runs one time and is gone; the same name replaces a task; stop by name and by id */
+    run(A, "task.stop('tick') once = 0 task.after(50, function() once = once + 1 end)");
+    CHECK(ag_tasks_count(A) == 1);
+    net.clock += 60;
+    ag_tasks_run(A);
+    net.clock += 60;
+    CHECK(ag_tasks_run(A) == -1 && ag_tasks_count(A) == 0);
+    CHECK(strcmp(run(A, "return once, __tasks[2]"), "=> 1\tnil") == 0);
+    CHECK(strcmp(run(A, "a, b = 0, 0 task.every(50, function() a = a + 1 end, 'x') local id = task.every(50, function() b = b + 1 end, 'x') "
+                        "return id, task.stop('nothing'), task.stop(99)"), "=> 4\tfalse\tfalse") == 0);
+    CHECK(ag_tasks_count(A) == 1);
+    net.clock += 60;
+    ag_tasks_run(A);
+    CHECK(strcmp(run(A, "return a, b, task.stop(4), task.stop(4)"), "=> 0\t1\ttrue\tfalse") == 0);
+
+    /* a task can stop itself, and register its own name again */
+    run(A, "s = 0 task.every(20, function() s = s + 1 task.stop('self') end, 'self') "
+           "r = 0 task.every(20, function() r = r + 1 if r == 1 then task.every(20, function() r = r + 10 end, 're') end end, 're')");
+    net.clock += 30;
+    ag_tasks_run(A);
+    net.clock += 30;
+    ag_tasks_run(A);
+    net.clock += 30;
+    ag_tasks_run(A);
+    CHECK(strcmp(run(A, "return s, r"), "=> 1\t21") == 0);
+    CHECK(ag_tasks_count(A) == 1);
+    run(A, "task.stop('re')");
+
+    /* bad arguments */
+    CHECK(strstr(run(A, "task.every(5, print)"), "the period is 10 to") != NULL);
+    CHECK(strstr(run(A, "task.every(50, 'x')"), "argument 2 must be a function") != NULL);
+    CHECK(strstr(run(A, "task.every(50, print, 'a b')"), "a task name can contain only") != NULL);
+    CHECK(strstr(run(A, "task.after(50, print, 'n', 20000)"), "the time limit of one run is 1 to 10000 ms") != NULL);
+    CHECK(strstr(run(A, "for i = 1, 17 do task.after(100000, print) end"), "there are already 16 tasks") != NULL);
+    run(A, "for i = 1, 200 do task.stop(i) end");
+    CHECK(ag_tasks_count(A) == 0);
+
+    /* an error and a time limit stop a task; the functions that change the context are refused in a task */
+    run(A, "task.every(20, function() error('boom') end, 'bad') task.every(20, function() while true do end end, 'spin', 30) "
+           "task.after(20, function() d1, d2 = pcall(ctx.drop, 1) c1, c2 = pcall(ctx.compact, 'a long enough summary text') end, 'ctx')");
+    net.clock += 30;
+    ag_tasks_run(A);
+    CHECK(ag_tasks_count(A) == 0);
+    o = run(A, "return d1, d2, c1, c2");
+    CHECK(strstr(o, "=> false\t") != NULL && strstr(o, "ctx.drop is not available in a background task\tfalse\t") != NULL);
+    o = run(A, "return task.log(true)");
+    CHECK(strstr(o, "Background task \"bad\" was stopped: error: t:1: boom\n") != NULL);
+    CHECK(strstr(o, "Background task \"spin\" was stopped: time limit exceeded (30 ms)\n") != NULL);
+
+    /* the next message tells the model, one time. The meter line counts the tasks. Tasks run while the request waits. */
+    run(A, "n = 0 task.every(100, function() n = n + 1 end, 'tick')");
+    read_agent = A;
+    net_reset(64);
+    net_add(t1);
+    CHECK(ag_turn(A, "hello", 5) == 0);
+    read_agent = NULL;
+    m = messages_of(0, &l);
+    CHECK(strncmp(m, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[harness] Background task \\\"bad\\\" was stopped: error: t:1: boom\\n"
+                     "Background task \\\"spin\\\" was stopped: time limit exceeded (30 ms)\"},{\"type\":\"text\",\"text\":\"hello\"}]}]", l) == 0);
+    CHECK(strcmp(run(A, "return n > 3"), "=> true") == 0);
+    net_reset(4096);
+    net_add(late);
+    net_add(t2);
+    CHECK(ag_turn(A, "more", 4) == 0);
+    m = messages_of(0, &l);
+    CHECK(strstr(m, "was stopped") == strstr(m, "was stopped: error: t:1: boom") && strstr(strstr(m, "spin") + 10, "was stopped") == NULL);
+    CHECK(strstr(m, "| background tasks: 1\"}") != NULL);
+    /* a task that fails while a tool script sleeps: the line comes with the result of that script */
+    m = messages_of(1, &l);
+    CHECK(strstr(m, "\"content\":\"=> 1\"},{\"type\":\"text\",\"text\":\"[harness] Background task \\\"late\\\" was stopped: error: run:1: too late\"},"
+                    "{\"type\":\"text\",\"text\":\"[harness] request ") != NULL);
+    net_reset(4096);
+    net_add(t3);
+    CHECK(ag_turn(A, "end", 3) == 0);
+    m = messages_of(0, &l);
+    CHECK(strstr(strstr(m, "stopped: error: run:1: too late") + 8, "stopped: error: run:1: too late") == NULL);     /* not a second time */
+
+    /* a new conversation keeps the tasks */
+    ag_reset(A);
+    CHECK(ag_tasks_count(A) == 1);
+    /* the meter line counts the tasks when it is written: a script of the model stops the last task, and the line
+     * that goes back with the result of that script shows no task any more */
+    net_reset(4096);
+    net_add(stop);
+    net_add(t2);
+    CHECK(ag_turn(A, "stop it", 7) == 0);
+    m = messages_of(1, &l);
+    CHECK(strstr(m, "\"content\":\"=> 2\"}") != NULL && strstr(strstr(m, "=> 2"), "[harness] request ") != NULL);
+    CHECK(strstr(strstr(m, "=> 2"), "background tasks") == NULL);
+    CHECK(ag_tasks_count(A) == 0);
+    ag_close(A);
+    free(t1), free(t2), free(t3), free(late), free(stop);
+}
+
+/* A script function of the platform that waits: it must see the time limit through ag_script_left. */
+static int f_wait(sal_State *S, int nargs)
+{
+    int first = ag_script_left(S);
+    (void)nargs;
+    for (;;) {
+        int left = ag_script_left(S);
+        if (left > first)
+            sal_error(S, "the time left grew");
+    }
+    return 0;
+}
+
+static void test_exec(void)
+{
+    static const sal_Reg funcs[] = {{"wait", f_wait}, {NULL, NULL}};
+    ag_Agent *A = open_agent();
+    char out[64];
+    CHECK(A != NULL);
+    sal_register(A->S, NULL, funcs);
+    /* ag_script_exec: same result text as a tool call; the chunk name is in error messages; globals stay */
+    CHECK(ag_script_exec(A, "boot_x = 41 print('hi') return boot_x + 1", 41, "boot/a.lua", 1000, out, sizeof out) == 0);
+    CHECK(strcmp(out, "hi\n=> 42") == 0);
+    CHECK(ag_script_exec(A, "error('bad')", 12, "boot/b.lua", 1000, out, sizeof out) == 1);
+    CHECK(strcmp(out, "error: boot/b.lua:1: bad") == 0);
+    CHECK(ag_script_exec(A, "return boot_x", 13, "c", 1000, out, 5) == 0 && strcmp(out, "=> 4") == 0);    /* output cut to the buffer */
+    CHECK(ag_script_exec(A, "x = = 1", 7, "boot/d.lua", 1000, NULL, 0) == 1);
+    /* a waiting script function stops at the time limit, and a script cannot catch that */
+    CHECK(ag_script_exec(A, "print(pcall(wait)) return 'not reached'", 39, "w", 30, out, sizeof out) == 1);
+    CHECK(strncmp(out, "stopped: time limit exceeded", 28) == 0);
+    /* outside a script run there is no limit */
+    CHECK(ag_script_exec(A, "return 1", 8, "e", 1000, out, sizeof out) == 0 && strcmp(out, "=> 1") == 0);
+    ag_close(A);
+}
+
+int main(void)
+{
+    static const size_t steps[] = {1, 3, 7, 64, 4096};
+    size_t i;
+    test_json();
+    for (i = 0; i < sizeof steps / sizeof steps[0]; i++)
+        test_tool_loop(steps[i], i % 2 ? 5 : 1000);
+    test_dropped();
+    test_errors();
+    test_context();
+    test_exec();
+    test_session();
+    test_tasks();
+    net_reset(1);
+    if (failures)
+        printf("agent FAILED %d/%d\n", checks - failures, checks);
+    else
+        printf("agent ok %d/%d\n", checks, checks);
+    return failures ? 1 : 0;
+}

@@ -1,0 +1,535 @@
+/* Conversation loop: user sentence → request → run the script if the model asks, send the result back → until the model stops calling tools */
+#include <stdio.h>
+#include "ag_int.h"
+
+#define MAX_ATTEMPTS 4
+
+void ag_event(ag_Agent *A, int ev, const char *s, size_t n)
+{
+    if (A->cfg.event)
+        A->cfg.event(A->cfg.event_ud, ev, s, n);
+}
+
+void ag_eventf(ag_Agent *A, int ev, const char *fmt, ...)
+{
+    char tmp[320];
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if ((size_t)n >= sizeof tmp)
+        n = (int)sizeof tmp - 1;
+    ag_event(A, ev, tmp, (size_t)n);
+}
+
+/* System prompt: PROMPT_1, the platform text, PROMPT_2, the list of functions, PROMPT_3, the session text of the platform.
+ * It is built when a conversation starts and cannot change before the conversation is cleared (a change invalidates the
+ * cache and thinking blocks). */
+static const char PROMPT_1[] =
+    "You are running in esp-lain, a small agent harness. The harness itself runs on the device described below: "
+    "it sends this conversation to the API and executes your tool calls on the device.\n\n"
+    "Device: ";
+static const char PROMPT_2[] =
+    "\n\n"
+    "You have one tool, `run`. It executes a script on the device in an interpreter called sal and returns what the "
+    "script printed, the values it returned, or its error. sal is this project's own implementation of a subset of "
+    "Lua 5.4.\n"
+    "- Available: integers and floats, strings, tables, functions and closures, varargs, multiple results, both "
+    "kinds of for loop, pcall and error, load, and the string, table and math libraries, with string patterns.\n"
+    "- Not available: metatables, coroutines, goto, xpcall, require, and the io, os, debug and utf8 libraries. "
+    "`#t` is the length of the array part of a table. Arithmetic does not convert strings to numbers. A gmatch "
+    "iterator works only in a for loop.\n"
+    "- Global variables and functions that a script defines stay defined for later calls, so you can build up "
+    "helpers. Local variables do not.\n"
+    "- A script is stopped when it passes its time limit or the memory limit of the interpreter. pcall cannot "
+    "catch that.\n"
+    "- A long result is cut in the middle.\n"
+    "These are all the functions outside the standard libraries, with their parameters. What a function returns "
+    "is not shown here: help(\"name\") returns the description of one function or of one group (\"fs\"), so read "
+    "it before you use a function for the first time:\n";
+static const char PROMPT_3[] =
+    "\n\n"
+    "Background tasks: task.every(ms, fn) and task.after(ms, fn) register a function that the harness calls later "
+    "in the same interpreter, also after your script has ended: between your tool calls, while a request to the "
+    "API is open, and while nobody talks to you. This is how a driver or a monitor keeps working. There is one "
+    "interpreter, so a task waits while another script runs (it does run while that script is in sleep()), and it "
+    "can be late. What a task prints goes to task.log(). A task that raises an error or passes its time limit is "
+    "stopped, and a [harness] line in your next message tells you.\n\n"
+    "The conversation is stored in the memory of the device and you manage it. Nothing is compacted automatically. "
+    "Each message from the user side ends with a line that starts with [harness]; it gives the request number, the "
+    "size of the context, the token counts, the estimated cost against the spending cap, and memory use. "
+    "ctx.list() shows the stored messages, ctx.drop(i, j) deletes messages, and ctx.compact(summary) replaces the "
+    "whole conversation with your summary when the current script ends. After messages are deleted the API "
+    "discards your reasoning from before that point and rebuilds its cache, so do it seldom and in large steps. "
+    "A summary is all that remains after compaction: put into it what the person asked for, what you found, and "
+    "what is still open.\n\n"
+    "The person reads your replies on a plain text terminal that does not render Markdown.";
+
+static int ident_ok(const char *s)
+{
+    size_t i;
+    if (!s[0] || strlen(s) > 60)
+        return 0;
+    for (i = 0; s[i]; i++)
+        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '-' ||
+              s[i] == '.' || s[i] == '_'))
+            return 0;
+    return 1;
+}
+
+/* Length of the group name: "fs.read" -> 2; a name without '.' -> 0 */
+static size_t group_len(const char *name)
+{
+    const char *dot = strchr(name, '.');
+    return dot ? (size_t)(dot - name) : 0;
+}
+
+/* Build the system prompt for a new conversation. 0 = success; -1 = out of memory (the old prompt is kept) */
+static int build_sysprompt(ag_Agent *A)
+{
+    ag_Buf raw, js;
+    int i;
+    agb_init(&raw, A);
+    agb_init(&js, A);
+    agb_put(&raw, PROMPT_1, sizeof PROMPT_1 - 1);
+    agb_puts(&raw, A->cfg.platform);
+    agb_put(&raw, PROMPT_2, sizeof PROMPT_2 - 1);
+    for (i = 0; i < A->ndocs; i++) {        /* one line for each group, in the order of registration */
+        const char *name = A->docs[i].name;
+        if (i) {
+            size_t g = group_len(name);
+            int same = g == group_len(A->docs[i - 1].name) && strncmp(name, A->docs[i - 1].name, g) == 0;
+            agb_puts(&raw, same ? ", " : "\n");
+        }
+        agb_puts(&raw, name);
+        agb_puts(&raw, A->docs[i].sig);
+    }
+    agb_put(&raw, PROMPT_3, sizeof PROMPT_3 - 1);
+    if (A->cfg.session_text) {
+        char *buf = ag_realloc(A, NULL, 0, AG_SESSION_CAP);
+        if (!buf) {
+            raw.oom = 1;
+        } else {
+            size_t n = A->cfg.session_text(A->cfg.plat_ud, buf, AG_SESSION_CAP);
+            if (n > AG_SESSION_CAP)
+                n = AG_SESSION_CAP;
+            if (n) {
+                agb_puts(&raw, "\n\n");
+                agb_put(&raw, buf, n);
+            }
+            ag_realloc(A, buf, AG_SESSION_CAP, 0);
+        }
+    }
+    if (!raw.oom)
+        agb_putjstr(&js, raw.p, raw.len);
+    if (raw.oom || js.oom) {
+        agb_free(&raw);
+        agb_free(&js);
+        return -1;
+    }
+    agb_free(&raw);
+    agb_free(&A->sysprompt);
+    A->sysprompt = js;
+    return 0;
+}
+
+ag_Agent *ag_open(const ag_Config *cfg)
+{
+    ag_Agent tmp, *A;
+    memset(&tmp, 0, sizeof tmp);
+    tmp.cfg = *cfg;
+    A = ag_realloc(&tmp, NULL, 0, sizeof *A);
+    if (!A)
+        return NULL;
+    memset(A, 0, sizeof *A);
+    A->cfg = *cfg;
+    if (!A->cfg.model)
+        A->cfg.model = "claude-opus-5-5";
+    if (!A->cfg.effort)
+        A->cfg.effort = "high";
+    if (A->cfg.max_tokens <= 0)
+        A->cfg.max_tokens = 32000;
+    if (!A->cfg.platform)
+        A->cfg.platform = "not described.";
+    if (!A->cfg.price_in) {     /* Claude Opus 5.5: 4 / 20 USD per million tokens; cache read 0.20; cache write estimated at 1.25x the input price */
+        A->cfg.price_in = 4000;
+        A->cfg.price_out = 20000;
+        A->cfg.price_cache_read = 200;
+        A->cfg.price_cache_write = 5000;
+    }
+    if (!A->cfg.spend_cap_nusd)
+        A->cfg.spend_cap_nusd = 2000000000LL;
+    if (!A->cfg.script_mem)
+        A->cfg.script_mem = 2u * 1024 * 1024;
+    if (A->cfg.script_timeout_ms <= 0)
+        A->cfg.script_timeout_ms = 10000;
+    if (A->cfg.script_timeout_max_ms <= 0)
+        A->cfg.script_timeout_max_ms = 600000;
+    if (!A->cfg.result_limit)
+        A->cfg.result_limit = 6000;
+    agb_init(&A->sysprompt, A);
+    agb_init(&A->note, A);
+    agb_init(&A->tasklog, A);
+    agb_init(&A->tnote, A);
+    agb_init(&A->out, A);
+    agb_init(&A->tmp, A);
+    if (!A->cfg.api_key || !A->cfg.transport.open || !A->cfg.now_ms || !A->cfg.sleep_ms || !ident_ok(A->cfg.model) ||
+        !ident_ok(A->cfg.effort))
+        goto fail;
+    /* The system prompt is built later, by the first ag_turn: it lists the functions that ag_script_open registers */
+    if (ag_script_open(A) < 0)
+        goto fail;
+    return A;
+fail:
+    ag_close(A);
+    return NULL;
+}
+
+void ag_close(ag_Agent *A)
+{
+    ag_Agent tmp;
+    if (!A)
+        return;
+    ag_script_close(A);
+    agc_clear(A);
+    if (A->msgs)
+        ag_realloc(A, A->msgs, (size_t)A->capmsg * sizeof(ag_Msg), 0);
+    if (A->compact)
+        ag_realloc(A, A->compact, A->compact_len, 0);
+    agb_free(&A->sysprompt);
+    agb_free(&A->note);
+    agb_free(&A->out);
+    agb_free(&A->tmp);
+    tmp = *A;
+    ag_realloc(&tmp, A, sizeof *A, 0);
+}
+
+void ag_reset(ag_Agent *A)
+{
+    agc_clear(A);
+    A->meter[0] = 0;
+    A->st.context_tokens = 0;
+}
+
+void ag_note(ag_Agent *A, const char *text, size_t len)
+{
+    agb_reset(&A->note);
+    A->note.oom = 0;
+    if (len) {
+        agb_puts(&A->note, "[harness] ");
+        agb_put(&A->note, text, len);
+    }
+    if (A->note.oom) {          /* no memory: the note is lost; the conversation still works */
+        agb_reset(&A->note);
+        A->note.oom = 0;
+    }
+}
+
+void ag_stats(ag_Agent *A, ag_Stats *out)
+{
+    *out = A->st;
+    out->messages = A->nmsg;
+    out->context_bytes = A->ctx_bytes;
+}
+
+/* 1234 → "1.2k"; write into dst, return dst */
+static const char *kfmt(char *dst, size_t cap, int64_t n)
+{
+    if (n < 1000)
+        snprintf(dst, cap, "%d", (int)n);
+    else if (n < 1000000)
+        snprintf(dst, cap, "%d.%dk", (int)(n / 1000), (int)(n % 1000 / 100));
+    else
+        snprintf(dst, cap, "%d.%02dM", (int)(n / 1000000), (int)(n % 1000000 / 10000));
+    return dst;
+}
+
+static void account(ag_Agent *A, const ag_Reply *r, int64_t ms)
+{
+    char a[16], b[16], c[16], d[16];
+    int64_t cost = r->in_tokens * A->cfg.price_in + r->out_tokens * A->cfg.price_out + r->cache_read * A->cfg.price_cache_read +
+                   r->cache_write * A->cfg.price_cache_write;
+    A->st.requests++;
+    A->st.in_tokens += r->in_tokens;
+    A->st.out_tokens += r->out_tokens;
+    A->st.cache_read_tokens += r->cache_read;
+    A->st.cache_write_tokens += r->cache_write;
+    A->st.spent_nusd += cost;
+    A->st.thinking_dropped += r->dropped;
+    A->st.context_tokens = r->in_tokens + r->cache_read + r->cache_write + r->out_tokens;
+    snprintf(A->meter, sizeof A->meter,
+             "[harness] request %d | context %s tokens in %d messages | this request: input %s (%s from cache), output %s | "
+             "cost $%d.%04d, total $%d.%04d of $%d.%02d | %d.%d s | memory: context %lu KB, script %lu KB",
+             A->st.requests, kfmt(a, sizeof a, A->st.context_tokens), A->nmsg,
+             kfmt(b, sizeof b, r->in_tokens + r->cache_read + r->cache_write), kfmt(c, sizeof c, r->cache_read),
+             kfmt(d, sizeof d, r->out_tokens), (int)(cost / 1000000000), (int)(cost % 1000000000 / 100000),
+             (int)(A->st.spent_nusd / 1000000000), (int)(A->st.spent_nusd % 1000000000 / 100000),
+             (int)(A->cfg.spend_cap_nusd / 1000000000), (int)(A->cfg.spend_cap_nusd % 1000000000 / 10000000), (int)(ms / 1000),
+             (int)(ms % 1000 / 100), (unsigned long)(A->ctx_bytes / 1024), (unsigned long)(sal_memused(A->S) / 1024));
+}
+
+/* The meter line with the number of background tasks. The number is read at this moment, not when the request
+ * ended: a script of that request can start or stop tasks, and an old number makes the model check again. */
+static size_t meter_line(ag_Agent *A, char *line, size_t cap)
+{
+    int tasks = ag_tasks_count(A);
+    if (tasks)
+        snprintf(line, cap, "%s | background tasks: %d", A->meter, tasks);
+    else
+        snprintf(line, cap, "%s", A->meter);
+    return strlen(line);
+}
+
+static void show_meter(ag_Agent *A)
+{
+    char line[sizeof A->meter + 40];
+    ag_event(A, AG_EV_STATUS, line, meter_line(A, line, sizeof line));
+}
+
+/* Append one text block to the content array */
+static void put_text_block(ag_Buf *c, int first, const char *s, size_t n)
+{
+    agb_puts(c, first ? "{\"type\":\"text\",\"text\":" : ",{\"type\":\"text\",\"text\":");
+    agb_putjstr(c, s, n);
+    agb_putc(c, '}');
+}
+
+static void put_meter(ag_Agent *A, ag_Buf *c)
+{
+    char line[sizeof A->meter + 40];
+    put_text_block(c, 0, line, meter_line(A, line, sizeof line));
+}
+
+/* Request with retry. 0 = success */
+static int request(ag_Agent *A, ag_Reply *r)
+{
+    int attempt, wait = 2;
+    for (attempt = 1;; attempt++) {
+        if (ag_api_request(A, r) == 0)
+            return 0;
+        if (!r->retryable || attempt >= MAX_ATTEMPTS || A->aborted)
+            return -1;
+        if (r->retryable > 1)
+            wait = r->retryable;
+        ag_eventf(A, AG_EV_STATUS, "request failed (%s); retrying in %d s", r->err, wait);
+        ag_wait(A, wait * 1000);        /* background tasks run during the wait */
+        if (A->aborted)
+            return -1;
+        wait = wait < 30 ? wait * 2 : 60;
+    }
+}
+
+/* Run each tool_use in content; build the next user message's content from the results. skip_reason not empty: do not run, reply with it */
+static void run_tools(ag_Agent *A, const char *content, size_t content_len, ag_Buf *c, const char *skip_reason)
+{
+    const char *end = content + content_len, *it, *ee, *v, *ve, *t, *te;
+    ag_Buf code, res;
+    int first = 1;
+    agb_init(&code, A);
+    agb_init(&res, A);
+    for (it = agj_first(content, end); it; it = agj_next(it, end)) {
+        char id[96] = "", name[48] = "";
+        int failed = 1;
+        if (agj_skip(it, end, &ee) < 0)
+            break;
+        if (!agj_get(it, ee, "type", &t, &te) || !agj_streq(t, te, "tool_use"))
+            continue;
+        if (agj_get(it, ee, "id", &v, &ve))
+            agj_strn(id, sizeof id, v, ve);
+        if (agj_get(it, ee, "name", &v, &ve))
+            agj_strn(name, sizeof name, v, ve);
+        agb_reset(&code);
+        agb_reset(&res);
+        if (skip_reason) {
+            agb_puts(&res, skip_reason);
+        } else if (A->aborted) {
+            agb_puts(&res, "not run: interrupted by the user");
+        } else if (strcmp(name, "run") != 0) {
+            agb_printf(&res, "unknown tool '%s'; the only tool is run", name);
+        } else if (!agj_path(it, ee, "input.code", &v, &ve) || agj_str(&code, v, ve) < 0 || code.oom) {
+            agb_puts(&res, "not run: the tool input was not valid JSON with a \"code\" string. Send the call again.");
+        } else {
+            int64_t tmo = 0;
+            if (agj_path(it, ee, "input.timeout_ms", &v, &ve))
+                tmo = agj_int(v, ve, 0);
+            if (tmo < 0 || tmo > 86400000)
+                tmo = 0;
+            ag_event(A, AG_EV_TOOL_CODE, code.p ? code.p : "", code.len);
+            failed = ag_script_run(A, code.p ? code.p : "", code.len, (int)tmo, &res);
+        }
+        ag_event(A, AG_EV_TOOL_RESULT, res.p ? res.p : "", res.len);
+        agb_puts(c, first ? "{\"type\":\"tool_result\",\"tool_use_id\":" : ",{\"type\":\"tool_result\",\"tool_use_id\":");
+        agb_putjstr(c, id, strlen(id));
+        agb_puts(c, ",\"content\":");
+        agb_putjstr(c, res.p, res.len);
+        if (failed)
+            agb_puts(c, ",\"is_error\":true");
+        agb_putc(c, '}');
+        first = 0;
+        if (res.oom)
+            c->oom = 1;
+    }
+    agb_free(&code);
+    agb_free(&res);
+}
+
+/* The model asks for compaction: replace the whole conversation with one user message = summary + result of the script just run */
+static int do_compact(ag_Agent *A, const ag_Buf *results)
+{
+    ag_Buf text, c;
+    const char *end = results->p + results->len, *it, *ee, *v, *ve;
+    agb_init(&text, A);
+    agb_init(&c, A);
+    agb_puts(&text, "[harness] The conversation was replaced by your summary, as you asked with ctx.compact. Your summary:\n\n");
+    agb_put(&text, A->compact, A->compact_len);
+    agb_puts(&text, "\n\n[harness] Result of the script that asked for the compaction:\n");
+    for (it = agj_first(results->p, end); it; it = agj_next(it, end)) {
+        if (agj_skip(it, end, &ee) < 0)
+            break;
+        if (agj_get(it, ee, "content", &v, &ve))
+            agj_str(&text, v, ve);
+        agb_putc(&text, '\n');
+    }
+    ag_realloc(A, A->compact, A->compact_len, 0);
+    A->compact = NULL;
+    agb_putc(&c, '[');
+    put_text_block(&c, 1, text.p, text.len);
+    put_meter(A, &c);
+    agb_putc(&c, ']');
+    if (text.oom)
+        c.oom = 1;
+    agb_free(&text);
+    if (c.oom) {
+        agb_free(&c);
+        return -1;
+    }
+    agc_clear(A);
+    return agc_append(A, 'u', 0, &c);
+}
+
+int ag_turn(ag_Agent *A, const char *text, size_t len)
+{
+    ag_Buf c;
+    ag_Reply r;
+    int was = A->nmsg, tnote;
+
+    A->aborted = 0;
+    if (A->nmsg == 0 && build_sysprompt(A) < 0) {       /* a new conversation starts here */
+        ag_eventf(A, AG_EV_ERROR, "out of memory");
+        return -1;
+    }
+    agb_init(&c, A);
+    agb_putc(&c, '[');
+    if (A->note.len)
+        put_text_block(&c, 1, A->note.p, A->note.len);
+    tnote = ag_task_note_put(A, &c, A->note.len == 0);
+    put_text_block(&c, A->note.len == 0 && !tnote, text, len);
+    if (A->meter[0])
+        put_meter(A, &c);
+    agb_putc(&c, ']');
+    if (agc_append(A, 'u', 0, &c) < 0) {
+        ag_eventf(A, AG_EV_ERROR, "out of memory");
+        return -1;
+    }
+    if (A->nmsg == was) {       /* merged into the user message before it: a failed request cannot take it out again */
+        agb_reset(&A->note);
+        ag_task_note_sent(A);
+    }
+
+    for (;;) {
+        int64_t t0;
+        const char *skip = NULL, *content;
+        size_t content_len;
+        int has_tools;
+
+        if (A->st.spent_nusd >= A->cfg.spend_cap_nusd) {
+            ag_eventf(A, AG_EV_ERROR, "spending cap reached ($%d.%02d); no more requests", (int)(A->cfg.spend_cap_nusd / 1000000000),
+                      (int)(A->cfg.spend_cap_nusd % 1000000000 / 10000000));
+            return -1;
+        }
+        t0 = A->cfg.now_ms(A->cfg.plat_ud);
+        if (request(A, &r) < 0) {
+            ag_eventf(A, AG_EV_ERROR, "%s", r.err);
+            /* This sentence failed before getting any answer: remove it, so it does not become two sentences when the user says it again */
+            if (A->nmsg == was + 1 && A->msgs[was].role == 'u' && !(A->msgs[was].flags & MSG_TOOL_RESULT))
+                agc_pop(A);
+            return -1;
+        }
+        agb_reset(&A->note);        /* delivered: it is in the context now */
+        ag_task_note_sent(A);
+        if (r.dropped) {
+            /* History was changed, so earlier thinking blocks no longer match; the API hid them from the model. Delete them from the record too,
+             * so they are not sent again each time. Delete from back to front, so earlier indexes stay the same */
+            int i, j;
+            for (i = 1; i < r.ndrops; i++)
+                for (j = i; j > 0 && (r.drops[j].msg > r.drops[j - 1].msg ||
+                                      (r.drops[j].msg == r.drops[j - 1].msg && r.drops[j].blk > r.drops[j - 1].blk)); j--) {
+                    int m = r.drops[j].msg, b = r.drops[j].blk;
+                    r.drops[j] = r.drops[j - 1];
+                    r.drops[j - 1].msg = m;
+                    r.drops[j - 1].blk = b;
+                }
+            for (i = 0; i < r.ndrops; i++)
+                agc_remove_thinking(A, r.drops[i].msg, r.drops[i].blk);
+            ag_eventf(A, AG_EV_STATUS, "the API discarded %d earlier thinking block(s) because the history changed", r.dropped);
+        }
+        if (strcmp(r.stop_reason, "refusal") == 0) {
+            /* Refused by the safety classifier: this answer does not go into the context (it may contain a half tool call) */
+            agb_free(&r.content);
+            account(A, &r, A->cfg.now_ms(A->cfg.plat_ud) - t0);
+            show_meter(A);
+            ag_eventf(A, AG_EV_ERROR, "the model declined this request (stop_reason: refusal)");
+            return -1;
+        }
+        has_tools = (r.flags & MSG_TOOL_USE) != 0;
+        if (!r.nblocks) {
+            agb_free(&r.content);
+        } else if (agc_append(A, 'a', r.flags, &r.content) < 0) {
+            ag_eventf(A, AG_EV_ERROR, "out of memory");
+            return -1;
+        }
+        account(A, &r, A->cfg.now_ms(A->cfg.plat_ud) - t0);
+        show_meter(A);
+        if (!has_tools) {
+            if (strcmp(r.stop_reason, "end_turn") != 0)
+                ag_eventf(A, AG_EV_STATUS, "the reply stopped with stop_reason: %s", r.stop_reason);
+            return 0;
+        }
+        if (strcmp(r.stop_reason, "tool_use") != 0)     /* For example max_tokens: the tool input may be cut in half, so it must not run */
+            skip = "not run: the reply was cut off before the tool call was complete. Send the call again, shorter if needed.";
+
+        /* The assistant message just stored. ctx.drop in a script cannot delete the last message, so this memory does not move while tools run */
+        content = A->msgs[A->nmsg - 1].json;
+        content_len = A->msgs[A->nmsg - 1].len;
+        agb_init(&c, A);
+        agb_putc(&c, '[');
+        run_tools(A, content, content_len, &c, skip);
+        if (A->compact && !c.oom) {
+            agb_putc(&c, ']');
+            if (do_compact(A, &c) < 0) {
+                agb_free(&c);
+                ag_eventf(A, AG_EV_ERROR, "out of memory during compaction");
+                return -1;
+            }
+            agb_free(&c);
+            ag_eventf(A, AG_EV_STATUS, "context compacted at the model's request");
+        } else {
+            ag_task_note_put(A, &c, 0);         /* a task that stopped while the tools ran */
+            put_meter(A, &c);
+            agb_putc(&c, ']');
+            if (agc_append(A, 'u', MSG_TOOL_RESULT, &c) < 0) {
+                ag_eventf(A, AG_EV_ERROR, "out of memory");
+                return -1;
+            }
+            ag_task_note_sent(A);               /* this message stays in the context */
+        }
+        A->meter[0] = 0;        /* Already written into this message */
+        if (A->aborted) {
+            ag_eventf(A, AG_EV_STATUS, "interrupted");
+            return -1;
+        }
+    }
+}

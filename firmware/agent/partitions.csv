@@ -1,0 +1,7 @@
+# Name,   Type, SubType, Offset,   Size
+# The first three lines are the same as the "single app (large)" table of ESP-IDF.
+# "storage" holds the files that scripts write (SPIFFS).
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  1500K,
+storage,  data, spiffs,  0x200000, 0x200000,
