@@ -1,7 +1,8 @@
 /* Conversation program on the host: same harness as on the board, with OpenSSL for TLS. Checks the request format and loop before the board.
- *   agent [-k keyfile] [-m model] [-e effort] [-c spending limit in USD] [-q] [one sentence ...]
+ *   agent [-k keyfile] [-m model] [-e effort] [-c spending limit in USD] [-H host] [-P path] [-q] [one sentence ...]
  * Without a sentence, read lines from stdin. /reset clears the context, /stats shows statistics, /quit exits. Ctrl-C interrupts this round.
- * Key file: it only needs a key starting with sk-ant-; other content is ignored. The key stays in memory only and is never printed.
+ * Key file: it only needs a key starting with sk-; other content is ignored. A Claude key (sk-ant-) goes to the Claude
+ * API only, and a different key does not go there. The key stays in memory only and is never printed.
  */
 #include <errno.h>
 #include <netdb.h>
@@ -13,6 +14,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include "agent.h"
@@ -148,27 +150,38 @@ static void on_event(void *ud, int ev, const char *s, size_t n)
     fflush(stdout);
 }
 
+static int is_keychar(int c)
+{
+    return c == '-' || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
 /* Find the key in the file. Returns a malloc'ed string; NULL if not found */
 static char *read_key(const char *path)
 {
     static char buf[4096];
     FILE *f = fopen(path, "rb");
     size_t n, i;
-    char *p, *key;
+    char *p, *key = NULL;
     if (!f)
         return NULL;
     n = fread(buf, 1, sizeof buf - 1, f);
     fclose(f);
     buf[n] = 0;
-    p = strstr(buf, "sk-ant-");
-    if (!p)
-        return NULL;
-    for (i = 0; p[i] && (p[i] == '-' || p[i] == '_' || (p[i] >= '0' && p[i] <= '9') || (p[i] >= 'a' && p[i] <= 'z') || (p[i] >= 'A' && p[i] <= 'Z')); i++)
-        ;
-    key = malloc(i + 1);
-    memcpy(key, p, i);
-    key[i] = 0;
-    memset(buf, 0, sizeof buf);
+    for (p = strstr(buf, "sk-"); p; p = strstr(p + 3, "sk-")) {
+        if (p > buf && is_keychar((unsigned char)p[-1]))
+            continue;
+        for (i = 0; p[i] && is_keychar((unsigned char)p[i]); i++)
+            ;
+        if (i < 19)         /* sk- plus at least 16 characters; skips words like "sk-1" */
+            continue;
+        key = malloc(i + 1);
+        if (key) {
+            memcpy(key, p, i);
+            key[i] = 0;
+        }
+        break;
+    }
+    OPENSSL_cleanse(buf, sizeof buf);
     return key;
 }
 
@@ -198,28 +211,52 @@ int main(int argc, char **argv)
             keyfile = argv[++i];
         else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc)
             c.model = argv[++i];
+        else if (strcmp(argv[i], "-H") == 0 && i + 1 < argc)
+            c.api_host = argv[++i];
+        else if (strcmp(argv[i], "-P") == 0 && i + 1 < argc)
+            c.api_path = argv[++i];
         else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc)
             c.effort = argv[++i];
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc)
             c.spend_cap_nusd = (int64_t)(atof(argv[++i]) * 1e9);
         else if (strcmp(argv[i], "-q") == 0)
             quiet = 1;
-        else {
+        else if (strcmp(argv[i], "--") == 0) {      /* the prompts start here, also one that starts with - */
+            first_prompt = i + 1 < argc ? i + 1 : 0;
+            break;
+        } else if (argv[i][0] == '-') {
+            /* not a prompt: an option with a typing error, or --help, must not go to the API as a message that costs money */
+            fprintf(stderr, "unknown option %s\nusage: agent [-k keyfile] [-m model] [-H host] [-P path] [-e effort] [-c cap] [-q] [--] [prompt ...]\n",
+                    argv[i]);
+            return 2;
+        } else {
             first_prompt = i;
             break;
         }
     }
     key = read_key(keyfile);
     if (!key) {
-        fprintf(stderr, "no API key (sk-ant-...) found in %s\n", keyfile);
+        fprintf(stderr, "no API key (sk-...) found in %s\n", keyfile);
         return 2;
     }
-    fprintf(stderr, "API key loaded (%lu characters)\n", (unsigned long)strlen(key));
+    /* The key of one provider must not go to another one: a Claude key starts with sk-ant-, and only that host gets it. */
+    {
+        const char *host = c.api_host;
+        if (!host)
+            ag_provider(c.model, &host, NULL);
+        if ((strncmp(key, "sk-ant-", 7) == 0) != (strcmp(host, "api.anthropic.com") == 0)) {
+            fprintf(stderr, "the key in %s is not a key for %s; give the right file with -k\n", keyfile, host);
+            rc = 2;
+            goto cleanup;
+        }
+        fprintf(stderr, "API key loaded (%lu characters), for %s\n", (unsigned long)strlen(key), host);
+    }
 
     tls.ctx = SSL_CTX_new(TLS_client_method());
     if (!tls.ctx || !SSL_CTX_set_default_verify_paths(tls.ctx)) {
         fprintf(stderr, "cannot set up TLS\n");
-        return 2;
+        rc = 2;
+        goto cleanup;
     }
     SSL_CTX_set_verify(tls.ctx, SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_min_proto_version(tls.ctx, TLS1_2_VERSION);
@@ -238,8 +275,9 @@ int main(int argc, char **argv)
                  "The person types in a terminal. There are no board functions here.";
     A = ag_open(&c);
     if (!A) {
-        fprintf(stderr, "cannot start the agent (bad model or effort name, or out of memory)\n");
-        return 2;
+        fprintf(stderr, "cannot start the agent (bad model, effort, host or path, or out of memory)\n");
+        rc = 2;
+        goto cleanup;
     }
     signal(SIGINT, on_sigint);
 
@@ -278,8 +316,12 @@ int main(int argc, char **argv)
     }
     show_stats(A);
     ag_close(A);
-    memset(key, 0, strlen(key));
-    free(key);
-    SSL_CTX_free(tls.ctx);
+cleanup:
+    if (key) {
+        OPENSSL_cleanse(key, strlen(key));
+        free(key);
+    }
+    if (tls.ctx)
+        SSL_CTX_free(tls.ctx);
     return rc;
 }

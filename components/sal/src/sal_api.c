@@ -27,7 +27,8 @@ void sal_settop(sal_State *S, int idx)
 {
     if (idx >= 0) {
         Value *top = S->cbase + idx;
-        sal_checkstack(S, idx);
+        if (top > S->sp)            /* only a longer stack needs room; to make it shorter is always possible */
+            sal_checkstack(S, (int)(top - S->sp));
         while (S->sp < top)
             setnil(S->sp++);
         S->sp = top;
@@ -108,6 +109,11 @@ void sal_pushtostring(sal_State *S, int idx)
     Value v = *idx2val(S, idx), r;
     setobj(&r, V_STR, salx_tostr(S, &v));
     push(S, &r);
+}
+
+const char *sal_totext(sal_State *S, int idx, char *buf, size_t *len)
+{
+    return salx_totext(idx2val(S, idx), buf, len);
 }
 
 void sal_pushnil(sal_State *S)

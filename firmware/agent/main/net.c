@@ -107,8 +107,9 @@ void net_forget(void)
     memset(&s_cred, 0, sizeof s_cred);
 }
 
-void net_set_wifi(const char *ssid, const char *identity, const char *password)
+bool net_set_wifi(const char *ssid, const char *identity, const char *password)
 {
+    esp_err_t e;
     wifi_config_t wc;
     net_forget();
     snprintf(s_cred.ssid, sizeof s_cred.ssid, "%s", ssid);
@@ -128,20 +129,27 @@ void net_set_wifi(const char *ssid, const char *identity, const char *password)
         memcpy(wc.sta.password, s_cred.password, strnlen(s_cred.password, sizeof wc.sta.password));
         wc.sta.threshold.authmode = s_cred.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     }
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
+    /* No ESP_ERROR_CHECK here: bad input from the console must not restart the board (it would lose the keys in RAM). */
+    e = esp_wifi_set_config(WIFI_IF_STA, &wc);
     memset(&wc, 0, sizeof wc);
-    if (s_cred.eap) {
+    if (e == ESP_OK && s_cred.eap) {
         /* PEAP/TTLS + MSCHAPv2, the same eduroam configuration as in earlier projects; the certificate of the RADIUS server is not checked */
         esp_eap_client_set_identity((const unsigned char *)s_cred.identity, (int)strlen(s_cred.identity));
         esp_eap_client_set_username((const unsigned char *)s_cred.identity, (int)strlen(s_cred.identity));
         esp_eap_client_set_password((const unsigned char *)s_cred.password, (int)strlen(s_cred.password));
         esp_eap_client_set_ttls_phase2_method(ESP_EAP_TTLS_PHASE2_MSCHAPV2);
-        ESP_ERROR_CHECK(esp_wifi_sta_enterprise_enable());
+        e = esp_wifi_sta_enterprise_enable();
+    }
+    if (e != ESP_OK) {
+        net_forget();
+        snprintf(s_err, sizeof s_err, "%s", esp_err_to_name(e));
+        return false;
     }
     s_retries = 0;
     s_err[0] = 0;
     s_have = true;
     esp_wifi_connect();
+    return true;
 }
 
 bool net_has_wifi(void)
@@ -151,12 +159,12 @@ bool net_has_wifi(void)
 
 bool net_up(void)
 {
-    return (xEventGroupGetBits(s_ev) & BIT_UP) != 0;
+    return s_ev && (xEventGroupGetBits(s_ev) & BIT_UP) != 0;
 }
 
 bool net_wait_up(int timeout_ms)
 {
-    return (xEventGroupWaitBits(s_ev, BIT_UP, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms)) & BIT_UP) != 0;
+    return s_ev && (xEventGroupWaitBits(s_ev, BIT_UP, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms)) & BIT_UP) != 0;
 }
 
 const char *net_ip(void)
@@ -181,14 +189,21 @@ int net_scan(void (*fn)(void *ud, const char *ssid, int rssi, bool enterprise), 
     wifi_ap_record_t *recs;
     uint16_t n = 0, i, j;
     esp_timer_stop(s_retry);        /* during the scan, do not let a reconnect interrupt it */
-    if (esp_wifi_scan_start(&sc, true) != ESP_OK)
+    if (esp_wifi_scan_start(&sc, true) != ESP_OK) {
+        if (s_have && !net_up())    /* the timer for the next try was stopped above: connect now */
+            esp_wifi_connect();
         return -1;
+    }
     esp_wifi_scan_get_ap_num(&n);
     if (n > 40)
         n = 40;
     recs = calloc(n ? n : 1, sizeof *recs);
-    if (!recs)
+    if (!recs) {
+        esp_wifi_clear_ap_list();
+        if (s_have && !net_up())
+            esp_wifi_connect();
         return -1;
+    }
     esp_wifi_scan_get_ap_records(&n, recs);
     for (i = 0; i < n; i++) {
         for (j = 0; j < i; j++)

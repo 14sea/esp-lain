@@ -6,33 +6,49 @@
 T=../tests
 fail=0
 
+ERR=$(mktemp) || exit 1
+trap 'rm -f "$ERR"' EXIT INT TERM
+
+# A functional test passes only if the exit code is 0 and the output is one line, "<name> ok" and the number of checks: a report from the checked build is a failure.
 for t in basics control functions tables strings patterns gc syntax; do
+    good=1
     for mode in "build/sal" "build/sal -g" "build/sal-san -g"; do
         out=$($mode $T/$t.lua 2>&1)
+        got=$?
+        lines=$(printf '%s\n' "$out" | wc -l)
         case "$out" in
-            "$t ok"*) ;;
-            *) echo "FAIL [$mode] $t: $out"; fail=1 ;;
+            "$t ok	"[0-9]*) ;;
+            *) lines=0 ;;
         esac
+        if [ "$got" != 0 ] || [ "$lines" != 1 ]; then
+            echo "FAIL [$mode] $t: exit $got: $out"; fail=1; good=0
+        fi
     done
-    echo "ok   $t"
+    if [ $good = 1 ]; then echo "ok   $t"; fi
 done
 
 # file | arguments | expected exit code | standard output | text that must be in standard error
 expect() {
     file=$1; flags=$2; code=$3; want_out=$4; want_err=$5
+    good=1
     for bin in build/sal build/sal-san; do
-        out=$($bin $flags $T/$file 2>/tmp/sal_err.$$)
+        out=$($bin $flags $T/$file 2>"$ERR")
         got=$?
-        err=$(cat /tmp/sal_err.$$); rm -f /tmp/sal_err.$$
+        err=$(cat "$ERR")
         if [ "$got" != "$code" ] || [ "$out" != "$want_out" ]; then
-            echo "FAIL [$bin $flags] $file: exit $got (want $code), stdout '$out' (want '$want_out'), stderr '$err'"; fail=1
+            echo "FAIL [$bin $flags] $file: exit $got (want $code), stdout '$out' (want '$want_out'), stderr '$err'"; fail=1; good=0
         fi
-        case "$err" in
-            *"$want_err"*) ;;
-            *) echo "FAIL [$bin $flags] $file: stderr '$err' (want '$want_err')"; fail=1 ;;
-        esac
+        if [ -z "$want_err" ]; then
+            # no error text is expected: standard error must be empty
+            if [ -n "$err" ]; then echo "FAIL [$bin $flags] $file: stderr '$err' (want nothing)"; fail=1; good=0; fi
+        else
+            case "$err" in
+                *"$want_err"*) ;;
+                *) echo "FAIL [$bin $flags] $file: stderr '$err' (want '$want_err')"; fail=1; good=0 ;;
+            esac
+        fi
     done
-    echo "ok   $file $flags"
+    if [ $good = 1 ]; then echo "ok   $file $flags"; fi
 }
 expect limit_budget.lua "-i 200000" 3 "start" "limit: instruction limit exceeded"
 expect limit_budget.lua "-i 200000 -g" 3 "start" "limit: instruction limit exceeded"

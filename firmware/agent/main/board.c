@@ -83,6 +83,9 @@ static int f_sys_delay_us(sal_State *S, int nargs)
     (void)nargs;
     if (us < 0 || us > 20000)
         sal_error(S, "sys.delay_us takes 0 to 20000; use sleep(ms) for longer waits");
+    /* The interpreter looks at the time limit only once in many instructions, and many delays add up to seconds:
+     * check the limit here too. poll_abort() also gives the idle task one tick every 50 ms. */
+    ag_script_left(S);
     esp_rom_delay_us((uint32_t)us);
     return 0;
 }

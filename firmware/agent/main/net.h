@@ -6,7 +6,7 @@
 
 void net_init(void);
 /* Set the network to join and start connecting. identity == NULL: normal password network; otherwise WPA2-Enterprise (eduroam) */
-void net_set_wifi(const char *ssid, const char *identity, const char *password);
+bool net_set_wifi(const char *ssid, const char *identity, const char *password);   /* false: refused, see net_last_error() */
 void net_forget(void);                  /* disconnect and erase the credentials in RAM */
 bool net_has_wifi(void);                /* credentials were already given */
 bool net_up(void);                      /* an IP address was already obtained */

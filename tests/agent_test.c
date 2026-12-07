@@ -29,13 +29,14 @@ static struct {
     size_t curlen, pos;
     size_t step;                        /* the most bytes each read gives */
     int opens, slept_ms;
+    const char *host;                   /* the only host that t_open accepts; NULL = api.anthropic.com */
     int64_t clock;
 } net;
 
 static int t_open(void *ud, const char *host, int port)
 {
     (void)ud;
-    if (strcmp(host, "api.anthropic.com") != 0 || port != 443 || net.next >= net.nresp)
+    if (strcmp(host, net.host ? net.host : "api.anthropic.com") != 0 || port != 443 || net.next >= net.nresp)
         return -1;
     net.cur = net.responses[net.next];
     net.curlen = strlen(net.cur);
@@ -167,6 +168,7 @@ static void net_add(const char *resp)
 }
 
 static size_t result_limit = 300;
+static const char *test_model;          /* NULL = the default model */
 
 static ag_Agent *open_agent(void)
 {
@@ -182,6 +184,7 @@ static ag_Agent *open_agent(void)
     c.api_key = "sk-test-KEY";
     c.platform = "test rig with a \"quoted\" name.";
     c.result_limit = result_limit;
+    c.model = test_model;
     return ag_open(&c);
 }
 
@@ -399,6 +402,46 @@ static void test_errors(void)
     net_reset(4096);
     CHECK(ag_turn(A, "q5", 2) < 0);
     CHECK(strstr(events, "<ERROR:cannot connect to api.anthropic.com>") != NULL);
+
+    /* a refusal of the first request of a turn: the sentence goes out of the conversation again, and the harness note stays */
+    {
+        static const char refusal_body[] =
+            "HTTP/1.1 200 OK\r\n\r\n"
+            EV("message_start", "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":-7}}}")
+            EV("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":-3}}")
+            EV("message_stop", "{\"type\":\"message_stop\"}");
+        static const char unauthorized_wait[] = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nretry-after: 2\r\n\r\n"
+                                                "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}";
+        int before;
+        int64_t spent;
+        ag_stats(A, &st);
+        before = st.messages;
+        spent = st.spent_nusd;
+        ag_note(A, "note for the model", 18);
+        net_reset(4096);
+        net_add(refusal_body);
+        CHECK(ag_turn(A, "refuse me", 9) < 0);
+        CHECK(strstr(events, "stop_reason: refusal") != NULL);
+        ag_stats(A, &st);
+        CHECK(st.messages == before && A->note.len > 0);
+        CHECK(st.spent_nusd >= spent);          /* a negative token count in a reply does not lower the cost */
+        /* a status that does not permit a new try stays that way with a retry-after header */
+        net_reset(4096);
+        net_add(unauthorized_wait);
+        net_add(ok);
+        CHECK(ag_turn(A, "q6", 2) < 0 && net.opens == 1);
+        /* sleep with the largest integer: stops at the time limit, no overflow */
+        CHECK(ag_script_exec(A, "sleep(math.maxinteger)", 22, "s", 40, NULL, 0) == 1);
+        /* at the spending cap, the new sentence is not stored */
+        ag_stats(A, &st);
+        before = st.messages;
+        A->st.spent_nusd = A->cfg.spend_cap_nusd;
+        net_reset(4096);
+        net_add(ok);
+        CHECK(ag_turn(A, "q7", 2) < 0 && net.opens == 0 && strstr(events, "spending cap reached") != NULL);
+        ag_stats(A, &st);
+        CHECK(st.messages == before);
+    }
     ag_close(A);
     free(ok);
     free(bad_input);
@@ -470,6 +513,37 @@ static void test_context(void)
     CHECK(strstr(m, "\"role\":\"assistant\"") == NULL);
     ag_stats(A, &st);
     CHECK(st.messages == 2);
+
+    /* The request after a compaction fails. The summary is all that is left of the conversation, so it must stay.
+     * (With a new conversation the summary is message 1, where the sentence of the person was.) */
+    ag_reset(A);
+    net_reset(4096);
+    net_add(compact);
+    CHECK(ag_turn(A, "compact now", 11) == -1);
+    ag_stats(A, &st);
+    CHECK(st.messages == 1 && A->msgs[0].role == 'u' && strstr(A->msgs[0].json, "The person asked two things; both are done.") != NULL);
+    /* and in a new conversation, a request that fails at the start of a turn still removes the new sentence */
+    ag_reset(A);
+    net_reset(4096);
+    CHECK(ag_turn(A, "again", 5) == -1);
+    ag_stats(A, &st);
+    CHECK(st.messages == 0);
+
+    /* ctx.compact from a script outside a turn does nothing to the next turn, and ag_reset forgets it */
+    {
+        char out[64];
+        char *tool = chunked(SSE_RUN("\"{\\\"code\\\": \\\"return 7\\\"}\"", 30), 80);
+        ag_reset(A);
+        CHECK(ag_script_exec(A, "ctx.compact('a stale summary, from a boot script')", 50, "boot/x.lua", 1000, out, sizeof out) == 0);
+        CHECK(A->compact != NULL);
+        net_reset(4096);
+        net_add(tool);
+        net_add(t6);
+        CHECK(ag_turn(A, "hello", 5) == 0);
+        ag_stats(A, &st);
+        CHECK(st.messages == 4 && A->compact == NULL && strstr(events, "context compacted") == NULL);
+        free(tool);
+    }
     ag_close(A);
     free(t1), free(t2), free(t3), free(t4), free(t5), free(t6), free(drop), free(big), free(slow), free(compact);
 }
@@ -757,6 +831,32 @@ static void test_tasks(void)
     CHECK(strstr(m, "\"content\":\"=> 2\"}") != NULL && strstr(strstr(m, "=> 2"), "[harness] request ") != NULL);
     CHECK(strstr(strstr(m, "=> 2"), "background tasks") == NULL);
     CHECK(ag_tasks_count(A) == 0);
+    /* sleep() runs the tasks also when the value stack of the script is almost full. An error at that point must not leave
+     * the harness in the state "a task is running" (all later print output would go to the task log). */
+    {
+        static const char deep[] = "task.every(10, function() ticks = (ticks or 0) + 1 end, 'tick') local function w(...) sleep(10) return 1 end local args, good, bad = {}, 0, 0 for i = 1, 240 do args[i] = i end local function deep(n, j, ...) local l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15, l16, l17, l18, l19, l20, l21, l22, l23, l24, l25, l26, l27, l28, l29, l30, l31, l32, l33, l34, l35, l36, l37, l38, l39, l40, l41, l42, l43, l44, l45, l46, l47, l48, l49, l50, l51, l52, l53, l54, l55, l56, l57, l58, l59, l60, l61, l62, l63, l64, l65, l66, l67, l68, l69, l70, l71, l72, l73, l74, l75, l76, l77, l78, l79, l80, l81, l82, l83, l84, l85, l86, l87, l88, l89, l90, l91, l92, l93, l94, l95, l96, l97, l98, l99, l100, l101, l102, l103, l104, l105, l106, l107, l108, l109, l110, l111, l112, l113, l114, l115, l116, l117, l118, l119, l120, l121, l122, l123, l124, l125, l126, l127, l128, l129, l130, l131, l132, l133, l134, l135, l136, l137, l138, l139, l140, l141, l142, l143, l144, l145, l146, l147, l148, l149 if n > 0 then return deep(n - 1, j, ...) end return w(table.unpack(args, 1, j)) end for k = 120, 160 do for j = 0, 6 do if pcall(deep, 5, j, table.unpack(args, 1, k)) then good = good + 1 else bad = bad + 1 end end end print(good > 0, bad > 0, ticks > 0)";
+        char out[64];
+        ag_script_exec(A, "task.stop('tick')", 17, "t", 1000, NULL, 0);
+        ag_script_exec(A, deep, sizeof deep - 1, "deep", 120000, out, sizeof out);
+        CHECK(strcmp(out, "true\ttrue\ttrue\n") == 0);
+        CHECK(A->cur_task == 0);
+        /* The way to a stack with no free slot: a native function gets its arguments with no stack check, and
+         * "..." can fill the stack to the last slot. So sleep(10, ...) can start with a full stack. The task that is due
+         * then cannot run; this must be an error of that sleep call only. (Before the correction, the harness stayed in
+         * the state "a task is running" and the output of the script went to the task log.) */
+        {
+            static const char direct[] =
+                "local args, bad = {}, 0 for i = 1, 1000 do args[i] = i end "
+                "local function f(...) sleep(10, ...) end "
+                "for k = 860, 900 do task.every(10, function() end, 'tick') sleep(10) "     /* a new task that is due at the next sleep */
+                "if not pcall(f, table.unpack(args, 1, k)) then bad = bad + 1 end end "
+                "task.stop('tick') print('still visible', bad > 0)";
+            ag_script_exec(A, direct, sizeof direct - 1, "direct", 120000, out, sizeof out);
+            CHECK(strcmp(out, "still visible\ttrue\n") == 0);
+            CHECK(A->cur_task == 0);
+        }
+        CHECK(strcmp(run(A, "task.stop('tick') print('visible')"), "visible\n") == 0);
+    }
     ag_close(A);
     free(t1), free(t2), free(t3), free(late), free(stop);
 }
@@ -793,7 +893,114 @@ static void test_exec(void)
     CHECK(strncmp(out, "stopped: time limit exceeded", 28) == 0);
     /* outside a script run there is no limit */
     CHECK(ag_script_exec(A, "return 1", 8, "e", 1000, out, sizeof out) == 0 && strcmp(out, "=> 1") == 0);
+    /* Return values are made into text outside the protected call. This must not need stack room or memory:
+     * a script that fills the value stack, or that uses all the script memory, still gives its result. */
+    {
+        char code[320];
+        int n, full = 0, over = 0;
+        for (n = 1500; n <= 2100; n += 7) {
+            int len = snprintf(code, sizeof code, "local t = {} for i = 1, %d do t[i] = i end return table.unpack(t)", n);
+            int st = ag_script_exec(A, code, (size_t)len, "many", 2000, out, sizeof out);
+            if (st == 0 && strncmp(out, "=> 1\t2\t3", 8) == 0)
+                full++;
+            else if (st == 1 && strstr(out, "too many results"))
+                over++;
+            else
+                CHECK(0);
+        }
+        CHECK(full > 0 && over > 0);
+        full = over = 0;
+        /* Fill the script memory (2 MB by default) to k bytes below the limit, then return values that are not strings. */
+        for (n = 0; n <= 240; n += 4) {
+            int len = snprintf(code, sizeof code,
+                               "collectgarbage() local lim, h, s, i = 2097152 - %d, nil, string.rep('x', 1000), 0 "
+                               "while collectgarbage('count') * 1024 < lim - 4000 do i = i + 1 h = {h, s .. i} end "
+                               "while collectgarbage('count') * 1024 < lim do h = {h} end return h, print, 1.5, true, nil", n);
+            int st = ag_script_exec(A, code, (size_t)len, "mem", 5000, out, sizeof out);
+            if (st == 0 && strncmp(out, "=> table: ", 10) == 0 && strstr(out, "\tfunction: builtin\t1.5\ttrue\tnil"))
+                full++;
+            else if (st == 1 && strstr(out, "not enough memory"))
+                over++;
+            else
+                CHECK(0);
+        }
+        CHECK(full > 2 && over > 2);
+        /* after a stop at the memory limit, the next script has memory again */
+        CHECK(ag_script_exec(A, "local t = {} for i = 1, 3000000 do t[i] = {} end", 48, "big", 5000, out, sizeof out) == 1 &&
+              strstr(out, "not enough memory"));
+        CHECK(ag_script_exec(A, "return 1 + 1", 12, "next", 1000, out, sizeof out) == 0 && strcmp(out, "=> 2") == 0);
+    }
     ag_close(A);
+}
+
+/* The name of the model selects the host, the path and the prices. */
+static void test_provider(void)
+{
+    const char *host = NULL, *path = NULL;
+    char *r1 = chunked(SSE_TEXT("hello", 1000, 100), 1000);
+    ag_Agent *A;
+    ag_Stats st;
+
+    ag_provider(NULL, &host, &path);
+    CHECK(strcmp(host, "api.anthropic.com") == 0 && strcmp(path, "/v1/messages") == 0);
+    ag_provider("claude-opus-5-5", &host, NULL);
+    CHECK(strcmp(host, "api.anthropic.com") == 0);
+    ag_provider("deepseek-v4-pro", &host, &path);
+    CHECK(strcmp(host, "api.deepseek.com") == 0 && strcmp(path, "/anthropic/v1/messages") == 0);
+    ag_provider("deepseek-flash", NULL, &path);
+    CHECK(strcmp(path, "/anthropic/v1/messages") == 0);
+
+    /* a request for a DeepSeek model goes to the DeepSeek host only, and the cost uses the DeepSeek prices */
+    test_model = "deepseek-flash";
+    A = open_agent();
+    net_reset(1000);
+    net_add(r1);
+    CHECK(A != NULL && ag_turn(A, "hi", 2) != 0);       /* the test network takes only the Claude host: no connection */
+    CHECK(net.opens == 0 && strstr(events, "cannot connect to api.deepseek.com") != NULL);
+    net.host = "api.deepseek.com";
+    net_reset(1000);
+    net_add(r1);
+    CHECK(ag_turn(A, "hi", 2) == 0 && net.opens == 1);
+    CHECK(strncmp(net.req[0], "POST /anthropic/v1/messages HTTP/1.1\r\nHost: api.deepseek.com\r\n", 62) == 0);
+    CHECK(strstr(net.req[0], "\"model\":\"deepseek-flash\"") != NULL);
+    ag_stats(A, &st);
+    CHECK(st.spent_nusd == 1000 * 300 + 100 * 1200);    /* 1000 input and 100 output tokens */
+    ag_close(A);
+    free(r1);
+    net.host = NULL;
+    test_model = NULL;
+
+    /* bad api_host or api_path is rejected by ag_open */
+    {
+        ag_Config bad;
+        memset(&bad, 0, sizeof bad);
+        bad.transport.open = t_open;
+        bad.transport.write = t_write;
+        bad.transport.read = t_read;
+        bad.transport.close = t_close;
+        bad.now_ms = t_now;
+        bad.sleep_ms = t_sleep;
+        bad.api_key = "sk-test-KEY";
+        {       /* the control: with a good host and path, this configuration opens */
+            ag_Agent *G;
+            bad.api_host = "api.example.com:8443";
+            bad.api_path = "/v1/messages?x=1";
+            G = ag_open(&bad);
+            CHECK(G != NULL);
+            if (G)
+                ag_close(G);
+            bad.api_path = NULL;
+        }
+        bad.api_host = "api.anthropic.com\r\nX-Bad: 1";
+        CHECK(ag_open(&bad) == NULL);
+        bad.api_host = "";
+        CHECK(ag_open(&bad) == NULL);
+        bad.api_host = "api.anthropic.com";
+        bad.api_path = "v1/messages";
+        CHECK(ag_open(&bad) == NULL);
+        bad.api_path = "/v1/messages HTTP/1.1";
+        CHECK(ag_open(&bad) == NULL);
+    }
 }
 
 int main(void)
@@ -809,6 +1016,7 @@ int main(void)
     test_exec();
     test_session();
     test_tasks();
+    test_provider();
     net_reset(1);
     if (failures)
         printf("agent FAILED %d/%d\n", checks - failures, checks);

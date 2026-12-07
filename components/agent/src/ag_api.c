@@ -96,17 +96,24 @@ static void api_error(ag_Reply *r, int status, const char *p, const char *end)
         seterr(r, retryable_type(type), "%s: %s", type, msg);
 }
 
-static void usage(ag_Reply *r, const char *p, const char *end)
+/* A token count from the reply; a value that cannot be a count (negative, or too large to multiply by a price) changes nothing */
+#define TOKENS_MAX 1000000000
+static void count(const char *p, const char *end, const char *name, int64_t *out)
 {
     const char *v, *ve;
-    if (agj_get(p, end, "input_tokens", &v, &ve))
-        r->in_tokens = agj_int(v, ve, r->in_tokens);
-    if (agj_get(p, end, "output_tokens", &v, &ve))
-        r->out_tokens = agj_int(v, ve, r->out_tokens);
-    if (agj_get(p, end, "cache_read_input_tokens", &v, &ve))
-        r->cache_read = agj_int(v, ve, r->cache_read);
-    if (agj_get(p, end, "cache_creation_input_tokens", &v, &ve))
-        r->cache_write = agj_int(v, ve, r->cache_write);
+    if (agj_get(p, end, name, &v, &ve)) {
+        int64_t n = agj_int(v, ve, *out);
+        if (n >= 0 && n <= TOKENS_MAX)
+            *out = n;
+    }
+}
+
+static void usage(ag_Reply *r, const char *p, const char *end)
+{
+    count(p, end, "input_tokens", &r->in_tokens);
+    count(p, end, "output_tokens", &r->out_tokens);
+    count(p, end, "cache_read_input_tokens", &r->cache_read);
+    count(p, end, "cache_creation_input_tokens", &r->cache_write);
 }
 
 /* input_transformations: record where the dropped thinking blocks are (path looks like "messages.3.content.0") */
@@ -322,10 +329,10 @@ int ag_api_request(ag_Agent *A, ag_Reply *r)
     agb_init(&r->content, A);
     agb_putc(&r->content, '[');
 
-    rc = ag_http_post(A, &h, "/v1/messages", emit_request, NULL, on_body, &st, err, sizeof err);
+    rc = ag_http_post(A, &h, A->cfg.api_path, emit_request, NULL, on_body, &st, err, sizeof err);
     if (h.status && h.status != 200) {
         api_error(r, h.status, st.errbody.p ? st.errbody.p : "", st.errbody.p ? st.errbody.p + st.errbody.len : "");
-        if (h.retry_after > 0)
+        if (h.retry_after > 0 && r->retryable)      /* only for a status that permits a new try (not 400, 401...) */
             r->retryable = h.retry_after < 120 ? h.retry_after : 120;      /* >1: wait this many seconds, then try again */
     } else if (!r->err[0]) {
         if (rc < 0)

@@ -179,4 +179,16 @@ local function many(v)
 end
 for v = 1, 10 do eq(many(v), v) end
 
+-- numeric for with a NaN limit or start: the loop does not run
+do
+  local runs = 0
+  for _ = 1, 0/0, 1.0 do runs = runs + 1 end
+  for _ = 0/0, 10 do runs = runs + 1 end
+  for _ = 1.0, 0/0, -1 do runs = runs + 1 end
+  eq(runs, 0)
+  for _ = 1.0, 3 do runs = runs + 1 end
+  for _ = 3.0, 1, -1 do runs = runs + 1 end
+  eq(runs, 6)
+end
+
 print("control ok", n)

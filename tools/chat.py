@@ -22,7 +22,9 @@ board shows a 6-digit pairing code on its own USB console; type it when this too
 Wi-Fi file (default: secret/wifi.txt; wifi.example.txt shows the format): "SSID: ..." and
 "Password: ..." lines for a home network; "eap_ssid: ...", "eap_identity: ...", "eap_password: ..."
 (or three bare lines) for WPA2-Enterprise. The file can hold one of the two or both.
-Key file (default: secret/claude_api.txt): any text that contains one sk-ant-... key.
+Key file: any text that contains one sk-... key. The default is secret/claude_api.txt, or
+secret/deepseek_api.txt when the model is a deepseek-... model (the name of the model selects
+the API). This tool does not send the key of one provider to a model of the other one.
 
 Needs pyserial.
 """
@@ -60,7 +62,7 @@ def parse_wifi(path):
 
 
 def read_key(path):
-    m = re.search(r"sk-ant-[A-Za-z0-9_-]+", open(path, encoding="utf-8", errors="replace").read())
+    m = re.search(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}", open(path, encoding="utf-8", errors="replace").read())
     return m.group(0) if m else None
 
 
@@ -144,8 +146,14 @@ class Board:
         while time.time() < end:
             if want_code:
                 code = passkey or input("pairing code (the board shows it on its own USB console): ").strip()
-                self.bridge_ask("@passkey " + code, "@")
-                want_code, passkey = False, None
+                passkey = None
+                if not (code.isascii() and code.isdigit() and len(code) == 6):
+                    print("the code has 6 digits")      # ask again; a bad code must not use one of the tries of the board
+                    continue
+                got = self.bridge_ask("@passkey " + code, "@")
+                if got and got.startswith("@err"):
+                    print("bridge: " + got[5:], flush=True)
+                want_code = False
                 end = time.time() + timeout
             for line in self.raw_lines(1.0):
                 if line.startswith("@up"):
@@ -179,9 +187,12 @@ class Board:
         return got
 
     def status(self):
-        for line in self.ask("/status", "status "):
-            if line.startswith("status "):
-                return dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
+        # Two tries: when nobody read the USB port for some time, the output buffer of the board is full of old lines,
+        # and the board drops the first answer while this program starts to empty the buffer.
+        for _ in range(2):
+            for line in self.ask("/status", "status "):
+                if line.startswith("status "):
+                    return dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
         return None
 
 
@@ -193,6 +204,16 @@ def wait_ready(b, timeout=90):
         time.sleep(1)
         st = b.status()
     return st
+
+
+def same_setting(name, have, want):
+    """The cap is a number: the board shows 2.00 for --cap 2, and that is not a change. The board keeps full cents."""
+    if name == "cap":
+        try:
+            return abs(float(have) - float(want)) < 0.006
+        except (TypeError, ValueError):
+            return False
+    return have == want
 
 
 def provision(b, args, key=True):
@@ -211,7 +232,7 @@ def provision(b, args, key=True):
             seen = {}
             for line in b.ask("/scan", "scan done", timeout=15):
                 p = line.split()
-                if p[0] == "ap" and len(p) == 4:
+                if len(p) == 4 and p[0] == "ap":
                     seen[p[1]] = p[3]
             home_seen = bool(home) and hx(home[0]) in seen
             eap_seen = bool(eap) and hx(eap[0]) in seen
@@ -229,15 +250,28 @@ def provision(b, args, key=True):
                 sys.exit("no enterprise network in the Wi-Fi file")
             b.ask("/eap %s %s %s" % (hx(eap[0]), hx(eap[1]), hx(eap[2])), "wifi credentials")
         print("wifi credentials sent (%s network)" % mode)
+    # The model first: its name selects the API, and the board erases a key that belongs to a different provider.
+    for name, val in (("model", args.model), ("effort", args.effort), ("cap", args.cap)):
+        if key and val and not same_setting(name, st.get(name), val):
+            # This clears the conversation on the board. The command waits behind a background task that runs now,
+            # and one run of a task can take 10 s.
+            got = b.ask("/set %s %s" % (name, val), ("setting changed", "error:", "busy:"), timeout=15.0)
+            if not got or not got[-1].startswith("setting changed"):
+                sys.exit("failed to set %s=%s: %s" % (name, val, got[-1] if got else "no answer from the board"))
+    st = b.status() or st
     if key and st.get("key") == "none":
-        key = read_key(args.key_file)
+        deepseek = (st.get("model") or "").startswith("deepseek-")
+        key_file = args.key_file or os.path.join(HERE, "..", "secret", "deepseek_api.txt" if deepseek else "claude_api.txt")
+        if not os.path.exists(key_file):
+            sys.exit("no key file at %s; give one with --key-file" % os.path.normpath(key_file))
+        key = read_key(key_file)
         if not key:
-            sys.exit("no sk-ant-... key in %s" % args.key_file)
+            sys.exit("no sk-... key in %s" % os.path.normpath(key_file))
+        if key.startswith("sk-ant-") == deepseek:
+            sys.exit("the key in %s is not a key for the model %s; give the right file with --key-file"
+                     % (os.path.normpath(key_file), st.get("model")))
         got = b.ask("/key " + key, "api key stored")
         print("api key sent" if got and got[-1].startswith("api key stored") else "the board did not confirm the key")
-    for name, val in (("model", args.model), ("effort", args.effort), ("cap", args.cap)):
-        if key and val and st.get(name) != val:
-            b.ask("/set %s %s" % (name, val), "setting changed")
     for _ in range(40):
         st = b.status() or {}
         if st.get("wifi") == "up":
@@ -255,13 +289,32 @@ def show(line):
 
 def one_turn(b, text, timeout):
     b.send(text.replace("\r", " ").replace("\n", " "))
+    stopped = False
     while True:
-        for line in b.lines(timeout):
-            show(line)
-            if line in (TAG + "done", TAG + "failed"):
-                return line.endswith("done")
-            if line.startswith(TAG + "error:") or line.startswith(TAG + "busy"):
-                return False
+        try:
+            for line in b.lines(10 if stopped else timeout):
+                show(line)
+                if line in (TAG + "done", TAG + "failed"):
+                    return line.endswith("done") and not stopped
+                if line.startswith(TAG + "error:") or line.startswith(TAG + "busy"):
+                    # A turn that fails ends with a "failed" line after the error. Read it now, or the next message gets it.
+                    for more in b.lines(1.0):
+                        show(more)
+                        if more in (TAG + "done", TAG + "failed"):
+                            break
+                    return False
+        except KeyboardInterrupt:
+            if stopped:
+                raise
+            # The board goes on with the turn (and with the cost) if only this program stops: tell the board.
+            stopped = True
+            b.s.write(b"\x03")
+            b.s.flush()
+            print("\n(interrupt sent to the board; Ctrl-C again exits now)", flush=True)
+            continue
+        if stopped:
+            print("(the board did not confirm the interrupt)")
+            return False
         if b.link is not False:
             print("(no output for %d s; giving up)" % timeout)
             return False
@@ -303,7 +356,7 @@ def main():
     ap.add_argument("--wifi", choices=("auto", "home", "eap"), default="auto")
     ap.add_argument("--wifi-file", default=os.path.join(HERE, "..", "secret", "wifi.txt"),
                     help="default: secret/wifi.txt; wifi.example.txt shows the format")
-    ap.add_argument("--key-file", default=os.path.join(HERE, "..", "secret", "claude_api.txt"))
+    ap.add_argument("--key-file", help="default: secret/claude_api.txt, or secret/deepseek_api.txt for a deepseek-... model")
     ap.add_argument("--model")
     ap.add_argument("--effort")
     ap.add_argument("--cap", help="spending cap in dollars, for example 1.00")
@@ -317,6 +370,8 @@ def main():
     ap.add_argument("--wipe", action="store_true", help="delete the memory files of the model in flash, clear the conversation, and exit")
     ap.add_argument("message", nargs="*")
     args = ap.parse_args()
+    if (args.unpair or args.passkey) and not args.ble:
+        sys.exit("--unpair and --passkey are for a bridge: give --ble too")
     if not args.port:
         ports = glob.glob("/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_*")
         if len(ports) != 1:

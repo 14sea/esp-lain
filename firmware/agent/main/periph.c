@@ -121,6 +121,7 @@ static int f_i2c_write(sal_State *S, int nargs)
     i2c_master_dev_handle_t dev = i2c_dev(S, 1);
     const char *data = sal_checklstring(S, 2, &len);
     (void)nargs;
+    ag_script_left(S);      /* each call can wait for the bus: look at the time limit */
     if (len == 0 || len > I2C_MAX)
         sal_error(S, "write 1 to %d bytes", I2C_MAX);
     if (!dev)
@@ -140,6 +141,7 @@ static int i2c_read(sal_State *S, bool with_write)
     const char *data = with_write ? sal_checklstring(S, 2, &wlen) : NULL;
     int64_t n = sal_checkinteger(S, with_write ? 3 : 2);
     esp_err_t e;
+    ag_script_left(S);
     if (n < 1 || n > I2C_MAX || (with_write && (wlen == 0 || wlen > I2C_MAX)))
         sal_error(S, "read and write 1 to %d bytes", I2C_MAX);
     if (!dev)
@@ -363,6 +365,7 @@ static int f_ws_write(sal_State *S, int nargs)
         s_ws_pin = pin;
     }
     memcpy(buf, data, len);
+    ag_script_left(S);
     if (rmt_transmit(s_ws_ch, s_ws_enc, buf, len, &tx) != ESP_OK || rmt_tx_wait_all_done(s_ws_ch, 200) != ESP_OK)
         return board_fail(S, "the WS2812 transmission failed");
     sal_pushboolean(S, 1);

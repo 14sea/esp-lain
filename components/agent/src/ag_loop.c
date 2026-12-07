@@ -80,6 +80,32 @@ static int ident_ok(const char *s)
     return 1;
 }
 
+static int host_ok(const char *s)
+{
+    size_t i;
+    if (!s[0] || strlen(s) > 253)
+        return 0;
+    for (i = 0; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == ':'))
+            return 0;
+    }
+    return 1;
+}
+
+static int path_ok(const char *s)
+{
+    size_t i;
+    if (s[0] != '/' || strlen(s) > 255)
+        return 0;
+    for (i = 0; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= ' ' || c >= 127)
+            return 0;
+    }
+    return 1;
+}
+
 /* Length of the group name: "fs.read" -> 2; a name without '.' -> 0 */
 static size_t group_len(const char *name)
 {
@@ -136,6 +162,39 @@ static int build_sysprompt(ag_Agent *A)
     return 0;
 }
 
+/* ---- Providers ----
+ * The model name selects the API endpoint and the prices (nano-USD per token) for the cost estimate.
+ * Claude Opus 5.5: 4 / 20 USD per million tokens, cache read 0.20, cache write estimated at 1.25x the input price.
+ * DeepSeek (prices of 2026-12, peak hours; off-peak is half, so the estimate is an upper limit): its endpoint takes the
+ * message format of the Claude API and ignores the fields it does not know. */
+typedef struct Provider {
+    const char *prefix, *host, *path;
+    int64_t in, out, cache_read, cache_write;
+} Provider;
+
+static const Provider PROVIDERS[] = {
+    {"deepseek-v4-pro", "api.deepseek.com", "/anthropic/v1/messages", 1320, 3960, 44, 1320},
+    {"deepseek-", "api.deepseek.com", "/anthropic/v1/messages", 300, 1200, 6, 300},
+    {"", "api.anthropic.com", "/v1/messages", 4000, 20000, 200, 5000},
+};
+
+static const Provider *provider_of(const char *model)
+{
+    const Provider *p = PROVIDERS;
+    while (model && strncmp(model, p->prefix, strlen(p->prefix)) != 0)
+        p++;
+    return model ? p : &PROVIDERS[sizeof PROVIDERS / sizeof PROVIDERS[0] - 1];
+}
+
+void ag_provider(const char *model, const char **host, const char **path)
+{
+    const Provider *p = provider_of(model);
+    if (host)
+        *host = p->host;
+    if (path)
+        *path = p->path;
+}
+
 ag_Agent *ag_open(const ag_Config *cfg)
 {
     ag_Agent tmp, *A;
@@ -154,11 +213,18 @@ ag_Agent *ag_open(const ag_Config *cfg)
         A->cfg.max_tokens = 32000;
     if (!A->cfg.platform)
         A->cfg.platform = "not described.";
-    if (!A->cfg.price_in) {     /* Claude Opus 5.5: 4 / 20 USD per million tokens; cache read 0.20; cache write estimated at 1.25x the input price */
-        A->cfg.price_in = 4000;
-        A->cfg.price_out = 20000;
-        A->cfg.price_cache_read = 200;
-        A->cfg.price_cache_write = 5000;
+    {
+        const Provider *pv = provider_of(A->cfg.model);
+        if (!A->cfg.api_host)
+            A->cfg.api_host = pv->host;
+        if (!A->cfg.api_path)
+            A->cfg.api_path = pv->path;
+        if (!A->cfg.price_in) {
+            A->cfg.price_in = pv->in;
+            A->cfg.price_out = pv->out;
+            A->cfg.price_cache_read = pv->cache_read;
+            A->cfg.price_cache_write = pv->cache_write;
+        }
     }
     if (!A->cfg.spend_cap_nusd)
         A->cfg.spend_cap_nusd = 2000000000LL;
@@ -177,7 +243,7 @@ ag_Agent *ag_open(const ag_Config *cfg)
     agb_init(&A->out, A);
     agb_init(&A->tmp, A);
     if (!A->cfg.api_key || !A->cfg.transport.open || !A->cfg.now_ms || !A->cfg.sleep_ms || !ident_ok(A->cfg.model) ||
-        !ident_ok(A->cfg.effort))
+        !ident_ok(A->cfg.effort) || !host_ok(A->cfg.api_host) || !path_ok(A->cfg.api_path))
         goto fail;
     /* The system prompt is built later, by the first ag_turn: it lists the functions that ag_script_open registers */
     if (ag_script_open(A) < 0)
@@ -207,9 +273,27 @@ void ag_close(ag_Agent *A)
     ag_realloc(&tmp, A, sizeof *A, 0);
 }
 
+/* Forget a compaction that a script asked for and that did not happen */
+static void clear_compact(ag_Agent *A)
+{
+    if (A->compact)
+        ag_realloc(A, A->compact, A->compact_len, 0);
+    A->compact = NULL;
+    A->compact_len = 0;
+}
+
+/* The tool results cannot be stored: remove the assistant message with the tool calls, because the API refuses
+ * a conversation where a tool call has no result. */
+static void drop_open_calls(ag_Agent *A)
+{
+    if (A->nmsg && A->msgs[A->nmsg - 1].role == 'a' && (A->msgs[A->nmsg - 1].flags & MSG_TOOL_USE))
+        agc_pop(A);
+}
+
 void ag_reset(ag_Agent *A)
 {
     agc_clear(A);
+    clear_compact(A);
     A->meter[0] = 0;
     A->st.context_tokens = 0;
 }
@@ -414,9 +498,15 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
 {
     ag_Buf c;
     ag_Reply r;
-    int was = A->nmsg, tnote;
+    int was = A->nmsg, tnote, first = 1;
 
     A->aborted = 0;
+    /* Before the sentence is stored: at the cap, each new try would add it to the conversation again. */
+    if (A->st.spent_nusd >= A->cfg.spend_cap_nusd) {
+        ag_eventf(A, AG_EV_ERROR, "spending cap reached ($%d.%02d); no more requests", (int)(A->cfg.spend_cap_nusd / 1000000000),
+                  (int)(A->cfg.spend_cap_nusd % 1000000000 / 10000000));
+        return -1;
+    }
     if (A->nmsg == 0 && build_sysprompt(A) < 0) {       /* a new conversation starts here */
         ag_eventf(A, AG_EV_ERROR, "out of memory");
         return -1;
@@ -443,7 +533,7 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
         int64_t t0;
         const char *skip = NULL, *content;
         size_t content_len;
-        int has_tools;
+        int has_tools, unsay;
 
         if (A->st.spent_nusd >= A->cfg.spend_cap_nusd) {
             ag_eventf(A, AG_EV_ERROR, "spending cap reached ($%d.%02d); no more requests", (int)(A->cfg.spend_cap_nusd / 1000000000),
@@ -454,12 +544,21 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
         if (request(A, &r) < 0) {
             ag_eventf(A, AG_EV_ERROR, "%s", r.err);
             /* This sentence failed before getting any answer: remove it, so it does not become two sentences when the user says it again */
-            if (A->nmsg == was + 1 && A->msgs[was].role == 'u' && !(A->msgs[was].flags & MSG_TOOL_RESULT))
+            /* Only for the first request of the turn: later, a script can have changed the conversation (ctx.compact, ctx.drop),
+             * and message `was` is then not the sentence of the person. */
+            if (first && A->nmsg == was + 1 && A->msgs[was].role == 'u' && !(A->msgs[was].flags & MSG_TOOL_RESULT))
                 agc_pop(A);
             return -1;
         }
-        agb_reset(&A->note);        /* delivered: it is in the context now */
-        ag_task_note_sent(A);
+        /* A refusal of the sentence of the person: take the sentence out again, or it goes to the model once more
+         * together with the next one. The harness notes then stay for the next sentence. */
+        unsay = first && strcmp(r.stop_reason, "refusal") == 0 && A->nmsg == was + 1 && A->msgs[was].role == 'u' &&
+                !(A->msgs[was].flags & MSG_TOOL_RESULT);
+        first = 0;
+        if (!unsay) {
+            agb_reset(&A->note);        /* delivered: it is in the context now */
+            ag_task_note_sent(A);
+        }
         if (r.dropped) {
             /* History was changed, so earlier thinking blocks no longer match; the API hid them from the model. Delete them from the record too,
              * so they are not sent again each time. Delete from back to front, so earlier indexes stay the same */
@@ -479,6 +578,8 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
         if (strcmp(r.stop_reason, "refusal") == 0) {
             /* Refused by the safety classifier: this answer does not go into the context (it may contain a half tool call) */
             agb_free(&r.content);
+            if (unsay)
+                agc_pop(A);
             account(A, &r, A->cfg.now_ms(A->cfg.plat_ud) - t0);
             show_meter(A);
             ag_eventf(A, AG_EV_ERROR, "the model declined this request (stop_reason: refusal)");
@@ -506,11 +607,13 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
         content_len = A->msgs[A->nmsg - 1].len;
         agb_init(&c, A);
         agb_putc(&c, '[');
+        clear_compact(A);       /* a request from a script that ran outside a turn (/run, boot script) does not count */
         run_tools(A, content, content_len, &c, skip);
         if (A->compact && !c.oom) {
             agb_putc(&c, ']');
             if (do_compact(A, &c) < 0) {
                 agb_free(&c);
+                drop_open_calls(A);
                 ag_eventf(A, AG_EV_ERROR, "out of memory during compaction");
                 return -1;
             }
@@ -521,6 +624,8 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
             put_meter(A, &c);
             agb_putc(&c, ']');
             if (agc_append(A, 'u', MSG_TOOL_RESULT, &c) < 0) {
+                clear_compact(A);
+                drop_open_calls(A);
                 ag_eventf(A, AG_EV_ERROR, "out of memory");
                 return -1;
             }

@@ -2,7 +2,7 @@
  * agent - the esp-lain harness: conversation loop, Claude API client, context store, script tool.
  *
  * Pure C99, no platform dependency. The platform (the test program on the host, the ESP32-S3 firmware) provides:
- *   - A TLS byte stream to api.anthropic.com:443 (ag_Transport). TLS itself is not implemented here.
+ *   - A TLS byte stream to port 443 of the API host (ag_Transport). TLS itself is not implemented here.
  *   - A clock, output, and polling (yield the CPU, check if the user wants to interrupt)
  * HTTP/1.1, chunked encoding, SSE and JSON are all done inside this component.
  *
@@ -68,11 +68,15 @@ typedef struct ag_Config {
 
     const char *api_key;        /* The caller guarantees it stays valid until ag_close */
     const char *model;          /* NULL = "claude-opus-5-5" */
+    /* Where the requests go. NULL = found from the name of the model with ag_provider(): the Claude API, or for
+     * "deepseek-..." models the endpoint of DeepSeek that takes the message format of the Claude API. */
+    const char *api_host, *api_path;
     const char *effort;         /* NULL = "high" */
     int max_tokens;             /* 0 = 32000 */
     const char *platform;       /* A short text for the system prompt: what hardware this is, how it talks to people */
 
-    /* Prices in nano-USD per token (= USD per million tokens x 1000). 0 = Opus 5.5 prices */
+    /* Prices in nano-USD per token (= USD per million tokens x 1000). 0 = the prices that ag_provider() knows for
+     * the model */
     int64_t price_in, price_out, price_cache_read, price_cache_write;
     int64_t spend_cap_nusd;     /* Hard spending limit (nano-USD); 0 = 2 USD */
 
@@ -95,6 +99,10 @@ typedef struct ag_Stats {
     int64_t spent_nusd;         /* Estimated total spending (nano-USD) */
     int thinking_dropped;       /* Thinking blocks the API dropped because the history was changed, total */
 } ag_Stats;
+
+/* The API host and path for a model name (the two can be NULL if not wanted). The platform uses the host to know if a
+ * new model belongs to a different provider: the API key of one provider must never go to another one. */
+void ag_provider(const char *model, const char **host, const char **path);
 
 ag_Agent *ag_open(const ag_Config *cfg);        /* Returns NULL on failure */
 void ag_close(ag_Agent *A);

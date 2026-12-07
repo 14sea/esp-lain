@@ -30,11 +30,20 @@ int agc_append(ag_Agent *A, char role, unsigned flags, ag_Buf *content)
             agb_free(&j);
             return -1;
         }
-        ag_realloc(A, m->json, m->cap, 0);
-        m->json = agb_detach(&j, &m->len, &m->cap);
+        {
+            /* Take the new text first: if there is no memory for it, the stored message stays as it was */
+            size_t nlen, ncap;
+            char *nj = agb_detach(&j, &nlen, &ncap);
+            if (!nj)
+                return -1;
+            ag_realloc(A, m->json, m->cap, 0);
+            m->json = nj;
+            m->len = nlen;
+            m->cap = ncap;
+        }
         m->flags |= flags;
         A->ctx_bytes += add;
-        return m->json ? 0 : -1;
+        return 0;
     }
     if (A->nmsg == A->capmsg) {
         int cap = A->capmsg ? A->capmsg * 2 : 16;

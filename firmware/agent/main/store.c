@@ -93,7 +93,8 @@ static void stable(void *arg)
  * If not, the old file was already removed and the new copy is complete: finish the rename. */
 static void recover(void)
 {
-    for (;;) {
+    int files;
+    for (files = 0; files < 64; files++) {      /* a limit, in case a file cannot be removed */
         char tmp[PATH_CAP + 2], real[PATH_CAP + 2];
         struct stat st;
         struct dirent *e;
@@ -113,8 +114,8 @@ static void recover(void)
         closedir(d);        /* change the directory only after it is closed */
         if (!found)
             return;
-        if (stat(real, &st) == 0 || rename(tmp, real) != 0)
-            unlink(tmp);
+        if ((stat(real, &st) == 0 || rename(tmp, real) != 0) && unlink(tmp) != 0)
+            return;     /* cannot repair this one; the same file would be found again */
     }
 }
 
@@ -186,7 +187,8 @@ void store_init(void)
     esp_timer_create_args_t ta = {.callback = stable, .name = "stable"};
     esp_timer_handle_t t;
     esp_reset_reason_t r = esp_reset_reason();
-    bool crash = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT || r == ESP_RST_BROWNOUT;
+    bool crash = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT || r == ESP_RST_BROWNOUT ||
+                 r == ESP_RST_CPU_LOCKUP;
 
     if (s_rec.magic != REC_MAGIC) {     /* first start after power-on: RTC memory has no record */
         s_rec.magic = REC_MAGIC;
@@ -334,8 +336,13 @@ static int write_file(sal_State *S, bool append)
     ok = fwrite(data, 1, len, f) == len;
     ok = fclose(f) == 0 && ok;
     if (ok && !append) {
+        struct stat st;
         unlink(path);
         ok = rename(tmp, path) == 0;
+        /* The old file is gone and the new one did not get its name: the copy with the mark is the only one.
+         * Keep it; the next start gives it its name (see recover). */
+        if (!ok && stat(path, &st) != 0)
+            return board_fail(S, "the write is not complete: the new content gets its name at the next start (/reboot)");
     }
     if (!ok) {
         if (!append)

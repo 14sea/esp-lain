@@ -269,14 +269,19 @@ int ag_http_post(ag_Agent *A, ag_Http *h, const char *path, ag_EmitFn emit, void
     ss->n = 0;
     ss->failed = 0;
 
-    if (t->open(t->ud, AG_HOST, 443) < 0) {
-        snprintf(err, errcap, "cannot connect to %s", AG_HOST);
+    if (t->open(t->ud, A->cfg.api_host, 443) < 0) {
+        snprintf(err, errcap, "cannot connect to %s", A->cfg.api_host);
         goto out;
     }
     n = snprintf(head, sizeof head,
                  "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\n"
                  "anthropic-version: %s\r\nanthropic-beta: %s\r\nConnection: close\r\nContent-Length: %lu\r\nx-api-key: ",
-                 path, AG_HOST, AG_API_VERSION, AG_BETAS, (unsigned long)body_len);
+                 path, A->cfg.api_host, AG_API_VERSION, AG_BETAS, (unsigned long)body_len);
+    if (n < 0 || (size_t)n >= sizeof head) {        /* a very long host or path: do not send a cut header */
+        snprintf(err, errcap, "request header too long");
+        t->close(t->ud);
+        goto out;
+    }
     send_sink(ss, head, (size_t)n);
     send_sink(ss, A->cfg.api_key, strlen(A->cfg.api_key));      /* The key does not go through the temporary buffer of snprintf */
     send_sink(ss, "\r\n\r\n", 4);

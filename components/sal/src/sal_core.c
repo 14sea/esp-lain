@@ -81,6 +81,9 @@ void salx_memerror(sal_State *S)
     else
         setnil(&S->errval);
     S->fatal = 1;
+    /* The objects of the stopped script are garbage now. Without this, the next sal_load has no memory to compile with,
+     * and it would not collect: the memory use can be below the collection threshold and above what the limit permits. */
+    S->gc_pending = 1;
     salx_throw(S);
 }
 
@@ -361,7 +364,7 @@ Str *salx_tfindstr(Table *t, const char *s, size_t len, uint32_t hash)
             return NULL;
         if (n->key.t == V_STR) {
             Str *k = strv(&n->key);
-            if (k->hash == hash && k->len == len && memcmp(k->s, s, len) == 0)
+            if (k->hash == hash && k->len == len && (len == 0 || memcmp(k->s, s, len) == 0))   /* s can be NULL when len is 0 */
                 return k;
         }
         i = (i + 1) & mask;

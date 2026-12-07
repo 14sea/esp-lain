@@ -6,7 +6,6 @@
 #include <string.h>
 #include "agent.h"
 
-#define AG_HOST "api.anthropic.com"
 #define AG_API_VERSION "2026-10-21"
 /* thinking-binding-controls: after the model edits its own history, the API drops invalid thinking blocks and does not return an error
  * server-side-fallback: when the safety classifier refuses, the server switches the model and runs again */

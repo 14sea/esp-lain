@@ -318,6 +318,7 @@ void salx_arith(sal_State *S, int op, const Value *a, const Value *b, Value *res
 void salx_concat(sal_State *S, const Value *a, const Value *b, Value *res);
 void salx_index(sal_State *S, const Value *o, const Value *key, Value *res);
 Str *salx_tostr(sal_State *S, const Value *v);
+const char *salx_totext(const Value *v, char *buf, size_t *len);
 
 /* sal_lib.c */
 void salx_openlibs(sal_State *S);

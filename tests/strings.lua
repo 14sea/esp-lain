@@ -88,4 +88,15 @@ eq(tostring("s"), "s"); eq(tostring(12), "12"); eq(tostring(1.0), "1.0"); eq(tos
 eq("a" < "b", true); eq("abc" < "abd", true); eq("Z" < "a", true); eq("a\0a" < "a\0b", true); eq("" == "", true)
 eq(("x"):len(), 1); eq(("abc").len, string.len); eq(("abc")[1], nil); eq(("abc").nosuch, nil)
 
+-- format: many leading zeros must not overflow the conversion buffer; the width and the precision have at most 2 digits
+fails(function() return string.format("%00000000000000000000000000d", 1) end, "invalid conversion")
+fails(function() return string.format("%.00000000000000000000000000d", 1) end, "invalid conversion")
+fails(function() return string.format("%100d", 1) end, "invalid conversion")
+fails(function() return string.format("%.100f", 1) end, "invalid conversion")
+eq(string.format("%05d|%-5d|%5.2f|%.3s|%+.0f", 42, 42, 3.14159, "abcdef", 2.5), "00042|42   | 3.14|abc|+2")
+eq(#string.format("%99d", 1), 99); eq(#string.format("%.99f", 1), 101); eq(string.format("%-+05d", 7), "+7   ")
+-- rep: an empty result returns immediately, also for a very large count
+eq(string.rep("", math.maxinteger), ""); eq(string.rep("", math.maxinteger, ""), ""); eq(string.rep("", 3, "x"), "xx")
+eq(string.rep("ab", 3, "-"), "ab-ab-ab"); eq(string.rep("ab", 0), ""); eq(string.rep("ab", -5, "x"), "")
+
 print("strings ok", n)

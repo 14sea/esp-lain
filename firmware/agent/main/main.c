@@ -1,4 +1,4 @@
-/* esp-lain firmware: the board calls the Claude API by itself and talks to a person over the serial port (native USB port)
+/* esp-lain firmware: the board calls the Claude API (or the DeepSeek API, by the name of the model) by itself and talks to a person over the serial port (native USB port)
  * or over Bluetooth LE (ble.c). Both carry the same lines; output goes to both.
  *
  * WiFi credentials and API key are not in firmware or flash: written over serial after each boot, kept in RAM only, lost on reset.
@@ -38,7 +38,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.5"
+#define VERSION "0.8"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -57,13 +57,24 @@ static char s_effort[16] = "high";
 static int64_t s_cap_nusd = 2000000000LL;
 
 /* ---- Output ---- */
+static bool s_usb_stuck;        /* a write did not fit: nobody reads the USB port (changes only under s_out_lock) */
+static size_t s_usb_ok;         /* bytes written with no failure between them, while s_usb_stuck is set */
+
 static void out_raw(const char *s, size_t n)
 {
-    /* must not block when nobody reads the serial port: wait at most 200 ms per chunk, drop the data if it cannot be written */
+    /* Must not block when nobody reads the serial port. The first write that does not fit waits 200 ms, then the data is dropped.
+     * After that, writes do not wait at all. Without this, each line costs 400 ms when the board has only a power supply on USB
+     * and the conversation uses Bluetooth. The port counts as read again after 256 bytes went in with no failure:
+     * one short piece that fits into the last free bytes of the buffer is not a sign of a reader. */
     while (n) {
-        int k = usb_serial_jtag_write_bytes(s, n, pdMS_TO_TICKS(200));
-        if (k <= 0)
+        int k = usb_serial_jtag_write_bytes(s, n, s_usb_stuck ? 0 : pdMS_TO_TICKS(200));
+        if (k <= 0) {
+            s_usb_stuck = true;
+            s_usb_ok = 0;
             break;
+        }
+        if (s_usb_stuck && (s_usb_ok += (size_t)k) >= 256)
+            s_usb_stuck = false;
         s += k;
         n -= (size_t)k;
     }
@@ -257,11 +268,26 @@ static bool agent_start(void)
     return s_agent != NULL;
 }
 
-static void stats(void);
+static void stats(char *reply, size_t rcap);
+
+/* Same character rule as ag_open(), so /set rejects a bad name before changing state or erasing the key. */
+static bool ident_ok(const char *s, size_t max)
+{
+    size_t i;
+    if (!s[0] || strlen(s) > max)
+        return false;
+    for (i = 0; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'))
+            return false;
+    }
+    return true;
+}
 
 /* Commands that use the script state or the conversation. They run in the agent task, so they never run at the same
- * time as a script or a background task. `line` is changed. */
-static void agent_command(char *line)
+ * time as a script or a background task. `line` is changed; the final status line is written to `reply` so agent_task
+ * can clear s_busy before sending it. */
+static void agent_command(char *line, char *reply, size_t rcap)
 {
     char *argv[4];
     int argc = 0;
@@ -273,37 +299,62 @@ static void agent_command(char *line)
     if (argc == 0)
         return;
     if (strcmp(argv[0], "/stats") == 0) {
-        stats();
+        stats(reply, rcap);
     } else if (strcmp(argv[0], "/set") == 0 && argc == 3) {
-        if (strcmp(argv[1], "model") == 0 && strlen(argv[2]) < sizeof s_model)
+        static const char bad_name[] = "error: the name of the %s has 1 to %d characters: letters, digits, '-', '.' and '_'";
+        if (strcmp(argv[1], "model") == 0) {
+            if (!ident_ok(argv[2], 60)) {
+                snprintf(reply, rcap, bad_name, "model", 60);
+                return;
+            }
+            /* The name of the model selects the provider. The key of one provider must never go to another one. */
+            const char *old_host, *new_host;
+            ag_provider(s_model, &old_host, NULL);
+            ag_provider(argv[2], &new_host, NULL);
+            if (strcmp(old_host, new_host) != 0 && s_key[0]) {
+                memset(s_key, 0, sizeof s_key);
+                say("api key erased: the new model uses %s; send /key again", new_host);
+            }
             strcpy(s_model, argv[2]);
-        else if (strcmp(argv[1], "effort") == 0 && strlen(argv[2]) < sizeof s_effort)
+        } else if (strcmp(argv[1], "effort") == 0) {
+            if (!ident_ok(argv[2], sizeof s_effort - 1)) {
+                snprintf(reply, rcap, bad_name, "effort", (int)sizeof s_effort - 1);
+                return;
+            }
             strcpy(s_effort, argv[2]);
-        else if (strcmp(argv[1], "cap") == 0 && atof(argv[2]) > 0)
-            s_cap_nusd = (int64_t)(atof(argv[2]) * 1e9);
-        else {
-            say("error: /set model|effort|cap <value>");
+        } else if (strcmp(argv[1], "cap") == 0) {
+            char *end;
+            double cap = strtod(argv[2], &end);
+            /* 0 is not a cap for the harness (it means "the default"), and /status shows cents: the smallest cap is
+             * one cent, and the value is kept in full cents, so /status shows exactly what is in use. */
+            if (*end != 0 || !(cap >= 0.01 && cap <= 10000.0)) {
+                snprintf(reply, rcap, "error: /set cap takes a number from 0.01 to 10000");
+                return;
+            }
+            s_cap_nusd = (int64_t)(cap * 100.0 + 0.5) * 10000000LL;
+        } else {
+            snprintf(reply, rcap, "error: /set model|effort|cap <value>");
             return;
         }
         if (s_agent) {      /* these are fixed when the session is created; after a change, start again */
             ag_close(s_agent);
             s_agent = NULL;
-            say("setting changed; the conversation was cleared");
+            snprintf(reply, rcap, "setting changed; the conversation was cleared");
         } else {
-            say("setting changed");
+            snprintf(reply, rcap, "setting changed");
         }
     } else if (strcmp(argv[0], "/reset") == 0) {
         if (s_agent)
             ag_reset(s_agent);
-        say("conversation cleared");
+        snprintf(reply, rcap, "conversation cleared");
     } else if (strcmp(argv[0], "/wipe") == 0) {
         int n = store_wipe_memory();
         if (s_agent)        /* the system prompt of the conversation shows the old index, so the conversation goes too */
             ag_reset(s_agent);
         if (n < 0)
-            say("error: the file system is not available");
+            snprintf(reply, rcap, "error: the file system is not available");
         else
-            say("memory erased (%d files); conversation cleared", n);
+            snprintf(reply, rcap, "memory erased (%d files); conversation cleared", n);
     } else if (strcmp(argv[0], "/forget") == 0) {
         if (s_agent) {
             ag_close(s_agent);
@@ -311,9 +362,9 @@ static void agent_command(char *line)
         }
         net_forget();
         memset(s_key, 0, sizeof s_key);
-        say("credentials and conversation erased from RAM");
+        snprintf(reply, rcap, "credentials and conversation erased from RAM");
     } else {
-        say("error: use /run <script>, /set model|effort|cap <value>, /reset, /wipe, /forget or /stats");
+        snprintf(reply, rcap, "error: use /run <script>, /set model|effort|cap <value>, /reset, /wipe, /forget or /stats");
     }
 }
 
@@ -328,6 +379,8 @@ static void agent_task(void *arg)
 {
     char *msg;
     (void)arg;
+    /* app_main creates this task first, but boot scripts can use the network functions: wait until Wi-Fi and Bluetooth are set up. */
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     /* Start-up work that needs the large stack of this task: mount the files, then run the boot scripts. */
     say("starting: files");
     store_init();
@@ -353,45 +406,51 @@ static void agent_task(void *arg)
         }
         if (xQueueReceive(s_msgs, &msg, wait < 0 ? portMAX_DELAY : pdMS_TO_TICKS(wait) ? pdMS_TO_TICKS(wait) : 1) != pdTRUE)
             continue;
-        s_interrupt = false;
-        if (strncmp(msg, "/run ", 5) == 0) {       /* a script from the person: no network, no model, not in the conversation */
-            static char res[4096];
-            int failed = 1;
-            if (!agent_start()) {
-                say("error: cannot start the script state");
+        {
+            char reply[256] = "";
+            s_interrupt = false;
+            if (strncmp(msg, "/run ", 5) == 0) {       /* a script from the person: no network, no model, not in the conversation */
+                static char res[4096];
+                int failed = 1;
+                if (!agent_start()) {
+                    say("error: cannot start the script state");
+                } else {
+                    failed = ag_script_exec(s_agent, msg + 5, strlen(msg + 5), "console", 0, res, sizeof res);
+                    out(res, strlen(res));
+                    out("\n", 1);
+                }
+                snprintf(reply, sizeof reply, "%s", failed ? "failed" : "done");
+            } else if (msg[0] == '/') {
+                agent_command(msg, reply, sizeof reply);
+            } else if (!s_key[0]) {
+                snprintf(reply, sizeof reply, "error: no API key yet; send /key");
+            } else if (!net_has_wifi()) {
+                snprintf(reply, sizeof reply, "error: no Wi-Fi credentials yet; send /wifi or /eap");
+            } else if (!net_wait_up(20000)) {
+                snprintf(reply, sizeof reply, "error: Wi-Fi is not connected (%s)", net_last_error()[0] ? net_last_error() : "still trying");
+            } else if (!agent_start()) {
+                snprintf(reply, sizeof reply, "error: cannot start the agent (out of memory or bad model/effort name)");
             } else {
-                failed = ag_script_exec(s_agent, msg + 5, strlen(msg + 5), "console", 0, res, sizeof res);
-                out(res, strlen(res));
-                out("\n", 1);
+                ag_Stats before, after;
+                int rc;
+                if (s_note)         /* ag_note replaces a note that was not delivered, so this is safe to repeat */
+                    ag_note(s_agent, s_note, strlen(s_note));
+                ag_stats(s_agent, &before);
+                rc = ag_turn(s_agent, msg, strlen(msg));
+                ag_stats(s_agent, &after);
+                if (s_note && after.requests > before.requests) {       /* a request with the note got an answer */
+                    free(s_note);
+                    s_note = NULL;
+                }
+                snprintf(reply, sizeof reply, "%s", rc == 0 ? "done" : "failed");
             }
-            say(failed ? "failed" : "done");
-        } else if (msg[0] == '/') {
-            agent_command(msg);
-        } else if (!s_key[0]) {
-            say("error: no API key yet; send /key");
-        } else if (!net_has_wifi()) {
-            say("error: no Wi-Fi credentials yet; send /wifi or /eap");
-        } else if (!net_wait_up(20000)) {
-            say("error: Wi-Fi is not connected (%s)", net_last_error()[0] ? net_last_error() : "still trying");
-        } else if (!agent_start()) {
-            say("error: cannot start the agent (out of memory or bad model/effort name)");
-        } else {
-            ag_Stats before, after;
-            int rc;
-            if (s_note)         /* ag_note replaces a note that was not delivered, so this is safe to repeat */
-                ag_note(s_agent, s_note, strlen(s_note));
-            ag_stats(s_agent, &before);
-            rc = ag_turn(s_agent, msg, strlen(msg));
-            ag_stats(s_agent, &after);
-            if (s_note && after.requests > before.requests) {       /* a request with the note got an answer */
-                free(s_note);
-                s_note = NULL;
-            }
-            say(rc == 0 ? "done" : "failed");
+            free(msg);
+            s_ntasks = s_agent ? ag_tasks_count(s_agent) : 0;
+            /* Clear s_busy before sending the final line so the next command from the host does not race with it. */
+            s_busy = false;
+            if (reply[0])
+                say("%s", reply);
         }
-        free(msg);
-        s_ntasks = s_agent ? ag_tasks_count(s_agent) : 0;
-        s_busy = false;
     }
 }
 
@@ -413,7 +472,7 @@ static int unhex(const char *h, char *dst, size_t cap)
 
 static void scan_cb(void *ud, const char *ssid, int rssi, bool enterprise)
 {
-    char hex[72];
+    char hex[72] = "";      /* a hidden network has an empty name */
     size_t i, n = strlen(ssid);
     (void)ud;
     for (i = 0; i < n && i < 32; i++)
@@ -436,18 +495,19 @@ static void status(void)
         say("wifi: %s", net_last_error());
 }
 
-static void stats(void)
+static void stats(char *reply, size_t rcap)
 {
     ag_Stats st;
     if (!s_agent) {
-        say("stats: no conversation yet");
+        snprintf(reply, rcap, "stats: no conversation yet");
         return;
     }
     ag_stats(s_agent, &st);
-    say("stats requests=%d messages=%d context_bytes=%u context_tokens=%d in=%d cache_read=%d cache_write=%d out=%d spent=$%d.%04d dropped=%d",
-        st.requests, st.messages, (unsigned)st.context_bytes, (int)st.context_tokens, (int)st.in_tokens, (int)st.cache_read_tokens,
-        (int)st.cache_write_tokens, (int)st.out_tokens, (int)(st.spent_nusd / 1000000000), (int)(st.spent_nusd % 1000000000 / 100000),
-        st.thinking_dropped);
+    snprintf(reply, rcap,
+             "stats requests=%d messages=%d context_bytes=%u context_tokens=%d in=%d cache_read=%d cache_write=%d out=%d spent=$%d.%04d dropped=%d",
+             st.requests, st.messages, (unsigned)st.context_bytes, (int)st.context_tokens, (int)st.in_tokens, (int)st.cache_read_tokens,
+             (int)st.cache_write_tokens, (int)st.out_tokens, (int)(st.spent_nusd / 1000000000), (int)(st.spent_nusd % 1000000000 / 100000),
+             st.thinking_dropped);
 }
 
 /* Commands that the console task runs at once: they do not use the script state.
@@ -493,27 +553,48 @@ static void command(char *line, bool from_ble)
         say("busy: wait for the current turn (or the start-up) or send /stop");
     } else if (strcmp(argv[0], "/wifi") == 0 && (argc == 2 || argc == 3)) {
         char ssid[33], pw[65] = "";
+        bool ok;
         if (unhex(argv[1], ssid, sizeof ssid) < 1 || (argc == 3 && unhex(argv[2], pw, sizeof pw) < 0)) {
             say("error: /wifi takes the SSID and the password as hexadecimal");
             return;
         }
-        net_set_wifi(ssid, NULL, pw);
+        if (pw[0] && strlen(pw) < 8) {
+            memset(pw, 0, sizeof pw);
+            say("error: a Wi-Fi password has 8 or more characters (no password = open network)");
+            return;
+        }
+        ok = net_set_wifi(ssid, NULL, pw);
         memset(pw, 0, sizeof pw);
-        say("wifi credentials stored in RAM; connecting");
+        if (ok)
+            say("wifi credentials stored in RAM; connecting");
+        else
+            say("error: the Wi-Fi driver refused these credentials: %s", net_last_error());
     } else if (strcmp(argv[0], "/eap") == 0 && argc == 4) {
         char ssid[33], id[96], pw[65];
+        bool ok;
         if (unhex(argv[1], ssid, sizeof ssid) < 1 || unhex(argv[2], id, sizeof id) < 1 || unhex(argv[3], pw, sizeof pw) < 1) {
             say("error: /eap takes SSID, identity and password as hexadecimal");
             return;
         }
-        net_set_wifi(ssid, id, pw);
+        ok = net_set_wifi(ssid, id, pw);
         memset(pw, 0, sizeof pw);
         memset(id, 0, sizeof id);
-        say("wifi credentials stored in RAM; connecting");
+        if (ok)
+            say("wifi credentials stored in RAM; connecting");
+        else
+            say("error: the Wi-Fi driver refused these credentials: %s", net_last_error());
     } else if (strcmp(argv[0], "/key") == 0 && argc == 2) {
         if (strlen(argv[1]) < 20 || strlen(argv[1]) >= sizeof s_key) {
             say("error: that does not look like an API key");
             return;
+        }
+        {   /* a Claude key starts with sk-ant-; it goes to the Claude API only, and other keys do not go there */
+            const char *host;
+            ag_provider(s_model, &host, NULL);
+            if ((strncmp(argv[1], "sk-ant-", 7) == 0) != (strcmp(host, "api.anthropic.com") == 0)) {
+                say("error: this key is not for %s, the provider of the model %s; send /set model first", host, s_model);
+                return;
+            }
         }
         strcpy(s_key, argv[1]);
         say("api key stored in RAM (%d characters)", (int)strlen(s_key));
@@ -614,9 +695,12 @@ void app_main(void)
     s_out_lock = xSemaphoreCreateMutex();
     s_msgs = xQueueCreate(1, sizeof(char *));
     /* The agent task first: its stack is one large block of internal RAM, and Wi-Fi leaves no block of this size. */
-    bool agent_ok = xTaskCreatePinnedToCore(agent_task, "agent", AGENT_STACK, NULL, 5, NULL, 1) == pdPASS;
+    TaskHandle_t agent = NULL;
+    bool agent_ok = xTaskCreatePinnedToCore(agent_task, "agent", AGENT_STACK, NULL, 5, &agent, 1) == pdPASS;
     net_init();
     ble_init();
+    if (agent_ok)
+        xTaskNotifyGive(agent);
     xTaskCreatePinnedToCore(console_task, "console", 8192, NULL, 6, NULL, 0);
     if (!agent_ok)
         say("error: not enough internal RAM for the agent task; the firmware cannot work");

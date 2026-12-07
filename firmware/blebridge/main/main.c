@@ -47,7 +47,7 @@
 
 void ble_store_config_init(void);
 
-#define VERSION "0.1"
+#define VERSION "0.2"
 #define LINE_MAX_LEN 4200       /* the esp-lain firmware takes lines of up to 4095 bytes */
 #define NAME_PREFIX "lain-"
 
@@ -271,7 +271,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
     case BLE_GAP_EVENT_ENC_CHANGE:
         s_want_passkey = false;
         if (ev->enc_change.status == 0 && ble_gap_conn_find(ev->enc_change.conn_handle, &d) == 0 &&
-            d.sec_state.encrypted && d.sec_state.authenticated) {
+            d.sec_state.encrypted && d.sec_state.authenticated && d.sec_state.key_size == 16) {
             if (ble_gattc_disc_svc_by_uuid(ev->enc_change.conn_handle, &s_svc_uuid.u, on_svc, NULL) != 0)
                 give_up(ev->enc_change.conn_handle, "discovery", -1);
         } else {
@@ -468,7 +468,7 @@ static void local_cmd(const char *line)
         struct ble_sm_io io = {.action = BLE_SM_IOACT_INPUT, .passkey = (uint32_t)strtoul(line + 9, NULL, 10)};
         if (!s_want_passkey || s_conn == BLE_HS_CONN_HANDLE_NONE)
             usb_printf("@err no_pairing_in_progress");
-        else if (strlen(line + 9) != 6 || io.passkey > 999999)
+        else if (strlen(line + 9) != 6 || strspn(line + 9, "0123456789") != 6)
             usb_printf("@err the code has 6 digits");
         else {
             s_want_passkey = false;

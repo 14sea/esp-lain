@@ -87,6 +87,10 @@ int64_t sal_tointegerx(sal_State *S, int idx, int *isnum);
 double sal_tonumberx(sal_State *S, int idx, int *isnum);
 const char *sal_tolstring(sal_State *S, int idx, size_t *len);     /* returns NULL if the value is not a string; no conversion */
 void sal_pushtostring(sal_State *S, int idx);                      /* any value -> string, push it */
+/* Any value -> text, with no allocation and no push, so it cannot raise an error (safe outside sal_pcall).
+ * A string gives its own bytes; other types are written to buf, which has SAL_TEXTBUF bytes. */
+#define SAL_TEXTBUF 64
+const char *sal_totext(sal_State *S, int idx, char *buf, size_t *len);
 
 void sal_pushnil(sal_State *S);
 void sal_pushboolean(sal_State *S, int b);

@@ -83,7 +83,7 @@ void salx_arith(sal_State *S, int op, const Value *a, const Value *b, Value *res
     case OP_IDIV: r = floor(x / y); break;
     case OP_MOD:
         r = fmod(x, y);
-        if ((r > 0) ? y < 0 : (r < 0 && y != r))
+        if (r != 0 && (r < 0) != (y < 0))      /* fmod has the sign of x; the result must have the sign of y */
             r += y;
         break;
     default: r = (y == 2) ? x * x : pow(x, y); break;
@@ -191,30 +191,49 @@ int salx_lessequal(sal_State *S, const Value *a, const Value *b)
     cmp_error(S, a, b);
 }
 
-Str *salx_tostr(sal_State *S, const Value *v)
+/* The text of any value, without allocation: a string gives its own bytes, all other types are written to buf (64 bytes). */
+const char *salx_totext(const Value *v, char *buf, size_t *len)
 {
-    char buf[64];
     int n;
     switch (v->t) {
     case V_STR:
-        return strv(v);
+        if (len)
+            *len = strv(v)->len;
+        return strv(v)->s;
     case V_NIL:
-        return salx_newstr(S, "nil", 3);
+        n = snprintf(buf, 64, "nil");
+        break;
     case V_BOOL:
-        return v->v.b ? salx_newstr(S, "true", 4) : salx_newstr(S, "false", 5);
+        n = snprintf(buf, 64, v->v.b ? "true" : "false");
+        break;
     case V_INT:
     case V_FLT:
         n = salx_num2str(v, buf);
-        return salx_newstr(S, buf, (size_t)n);
+        break;
     case V_CFUNC:
-        return salx_newstr(S, "function: builtin", 17);
+        n = snprintf(buf, 64, "function: builtin");
+        break;
     case V_TABLE:
-        n = snprintf(buf, sizeof buf, "table: %p", (void *)v->v.o);
-        return salx_newstr(S, buf, (size_t)n);
+        n = snprintf(buf, 64, "table: %p", (void *)v->v.o);
+        break;
     default:
-        n = snprintf(buf, sizeof buf, "function: %p", (void *)v->v.o);
-        return salx_newstr(S, buf, (size_t)n);
+        n = snprintf(buf, 64, "function: %p", (void *)v->v.o);
+        break;
     }
+    if (len)
+        *len = n > 0 ? (size_t)n : 0;
+    return buf;
+}
+
+Str *salx_tostr(sal_State *S, const Value *v)
+{
+    char buf[64];
+    size_t n;
+    const char *s;
+    if (v->t == V_STR)
+        return strv(v);
+    s = salx_totext(v, buf, &n);
+    return salx_newstr(S, s, n);
 }
 
 void salx_concat(sal_State *S, const Value *a, const Value *b, Value *res)
@@ -377,11 +396,13 @@ int salx_precall(sal_State *S, Value *f, int nargs, int nres, int flags)
         Proto *p = cl->p;
         Frame *nf;
         Value *base;
-        int nvar = 0, i;
+        int nvar = 0, i, need;
 
         if (S->nframes >= S->max_frames)
             salx_error(S, "stack overflow (too many nested calls)");
-        if (S->sp >= S->stack_last)
+        /* Room for the parameters that this call pushes, and one slot more: sp stays below stack_last. */
+        need = p->is_vararg ? p->nparams : (nargs < p->nparams ? p->nparams - nargs : 0);
+        if (S->stack_last - S->sp <= need)
             salx_error(S, "stack overflow");
         if (!p->is_vararg) {
             for (; nargs < p->nparams; nargs++)
@@ -529,6 +550,7 @@ int sal_load(sal_State *S, const char *src, size_t len, const char *chunkname)
 {
     struct sal_jmp j;
     volatile int status = SAL_OK;
+    ptrdiff_t top = S->sp - S->stack;
 
     if (S->gc_pending && !S->lex)
         sal_gc(S);
@@ -546,7 +568,8 @@ int sal_load(sal_State *S, const char *src, size_t len, const char *chunkname)
         salx_compile_cleanup(S);
         status = S->fatal ? SAL_ERRLIMIT : SAL_ERRSYNTAX;
         S->fatal = 0;
-        *S->sp++ = S->errval;       /* the stack top always keeps a margin, so this does not overflow */
+        S->sp = S->stack + top;     /* sp at entry is not above stack_last + the margin, so one more value does not overflow */
+        *S->sp++ = S->errval;
         setnil(&S->errval);
     }
     S->jmp = j.prev;
@@ -608,7 +631,7 @@ void salx_execute(sal_State *S)
         switch (GET_OP(i)) {
         case OP_NIL: {
             uint32_t n = GET_AX(i);
-            if ((size_t)(S->stack_last - S->sp) < n)
+            if (S->stack_last - S->sp < (ptrdiff_t)n)      /* signed: a cast to unsigned would hide sp > stack_last */
                 salx_error(S, "stack overflow");
             while (n--)
                 setnil(S->sp++);
@@ -870,7 +893,8 @@ void salx_execute(sal_State *S)
                     *S->sp++ = src[m];
                 S->nmulti = n;
             } else {
-                PUSHCHK();
+                if (S->stack_last - S->sp < want)
+                    salx_error(S, "stack overflow");
                 for (m = 0; m < want; m++) {
                     if (m < n)
                         *S->sp = src[m];
@@ -945,7 +969,7 @@ void salx_execute(sal_State *S)
                     salx_error(S, "'for' step must be a number");
                 if (st == 0)
                     salx_error(S, "'for' step is zero");
-                skip = st > 0 ? l < i0 : i0 < l;
+                skip = st > 0 ? !(i0 <= l) : !(l <= i0);       /* written this way, a NaN skips the loop */
                 setflt(init, i0);
                 setflt(lim, l);
                 setflt(step, st);

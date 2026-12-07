@@ -123,4 +123,9 @@ end
 fails(function() return math.random(2, 1) end, "interval is empty")
 fails(function() return math.floor("x") end, "number expected")
 
+-- float modulo: the result has the sign of the divisor
+eq(-5.0 % -3.0, -2.0); eq(-1.0 % -2.0, -1.0); eq(5.0 % -3.0, -1.0); eq(-5.0 % 3.0, 1.0); eq(5.5 % 2.0, 1.5)
+eq(6.0 % -3.0, 0.0); eq(-6.0 % 3.0, 0.0); eq(5.0 % math.huge, 5.0); eq(-5.0 % math.huge, math.huge); eq(5.0 % -math.huge, -math.huge)
+eq(-5 % -3, -2); eq(5 % -3, -1); eq(-5 % 3, 1); eq(-5.5 % -2, -1.5)
+
 print("basics ok", n)

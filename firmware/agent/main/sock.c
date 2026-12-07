@@ -11,12 +11,22 @@
 #define SLICE_MS 50         /* the longest wait between two checks of the time limit */
 
 static int s_fd[SOCKS] = {-1, -1, -1, -1};
+static int s_pending = -1;      /* the table entry of a connect that is in progress, or -1 */
 
 static void sock_free(int id)
 {
     if (s_fd[id] >= 0)
         close(s_fd[id]);
     s_fd[id] = -1;
+}
+
+/* A connect that the time limit of the script interrupted leaves its socket in the table, and the script never got
+ * its number. The next tcp.connect calls this first. */
+static void drop_pending(void)
+{
+    if (s_pending >= 0)
+        sock_free(s_pending);
+    s_pending = -1;
 }
 
 static int sock_arg(sal_State *S, int arg)
@@ -58,6 +68,7 @@ static int f_connect(sal_State *S, int nargs)
     int id, fd, err = 0;
     socklen_t elen = sizeof err;
 
+    drop_pending();
     if (port < 1 || port > 65535)
         sal_error(S, "the port must be 1 to 65535");
     if (!net_up())
@@ -70,6 +81,7 @@ static int f_connect(sal_State *S, int nargs)
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     snprintf(service, sizeof service, "%d", (int)port);
+    ag_script_left(S);      /* the name lookup below cannot be interrupted: do not start it when the time is over */
     if (getaddrinfo(host, service, &hints, &res) != 0 || !res)       /* the name lookup can take some seconds */
         return board_fail(S, "cannot find the address of this host");
     fd = socket(res->ai_family, res->ai_socktype, 0);
@@ -78,17 +90,20 @@ static int f_connect(sal_State *S, int nargs)
         return board_fail(S, "cannot create a socket");
     }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    s_fd[id] = fd;      /* from here, an exit at the time limit leaves the socket in the table and tcp.close can free it */
+    s_fd[id] = fd;
     if (connect(fd, res->ai_addr, res->ai_addrlen) != 0 && errno != EINPROGRESS) {
         freeaddrinfo(res);
         sock_free(id);
         return board_fail(S, "the connection failed: %s", strerror(errno));
     }
     freeaddrinfo(res);
+    s_pending = id;     /* an exit at the time limit inside wait_fd leaves the socket in the table: drop_pending frees it */
     if (!wait_fd(S, fd, true, timeout)) {
+        s_pending = -1;
         sock_free(id);
         return board_fail(S, "timeout");
     }
+    s_pending = -1;
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
         sock_free(id);
         return board_fail(S, "the connection failed: %s", strerror(err ? err : errno));
@@ -155,6 +170,7 @@ void sock_setup_script(ag_Agent *A, sal_State *S)
     int i;
     for (i = 0; i < SOCKS; i++)     /* a new script state starts with no connections */
         sock_free(i);
+    s_pending = -1;
     sal_register(S, "tcp", tcp_funcs);
     ag_adddoc(A, "tcp.connect", "(host, port [, timeout_ms])", "Opens a TCP connection (no TLS). Returns a connection number, or nil and a message. At most 4 connections. Default timeout 5000 ms.");
     ag_adddoc(A, "tcp.send", "(conn, data)", "Sends all bytes of data. Returns the number of bytes, or nil and a message.");

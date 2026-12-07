@@ -187,6 +187,8 @@ static void run_task(ag_Agent *A, ag_Task *t, int nested)
     int top = sal_gettop(S), id = t->id, st;
     char label[64], name[sizeof t->name];
 
+    /* Before any state changes: inside sleep() the stack of the script can be full, and the error leaves this function. */
+    sal_checkstack(S, 4);
     strcpy(name, t->name);
     strcpy(A->cur_name, name);
     A->cur_task = id;

@@ -56,6 +56,8 @@ static int f_sleep(sal_State *S, int nargs)
     (void)nargs;
     if (ms < 0)
         ms = 0;
+    if (ms > INT32_MAX)         /* 24 days: more than any time limit, and now + ms cannot overflow */
+        ms = INT32_MAX;
     end = A->cfg.now_ms(A->cfg.plat_ud) + ms;
     for (;;) {      /* Sleep in small steps, so the time limit and user interrupt still work */
         int64_t left = end - A->cfg.now_ms(A->cfg.plat_ud);
@@ -328,6 +330,7 @@ static int run_chunk(ag_Agent *A, const char *code, size_t len, const char *chun
     A->deadline = A->cfg.now_ms(A->cfg.plat_ud) + timeout_ms;
 
     sal_settop(S, 0);
+    A->cur_task = 0;        /* defensive: no background task runs at this point */
     A->in_script = 1;
     if (A->cfg.script_mark)
         A->cfg.script_mark(A->cfg.plat_ud, code, len, chunkname);
@@ -357,14 +360,13 @@ static int run_chunk(ag_Agent *A, const char *code, size_t len, const char *chun
             agb_putc(&full, '\n');
         agb_puts(&full, "=> ");
         for (i = 1; i <= n; i++) {
+            /* We are outside sal_pcall here: an error would stop the program. sal_totext cannot raise one. */
+            char tmp[SAL_TEXTBUF];
             size_t l;
-            const char *s;
-            sal_pushtostring(S, i);
-            s = sal_tolstring(S, -1, &l);
+            const char *s = sal_totext(S, i, tmp, &l);
             if (i > 1)
                 agb_putc(&full, '\t');
             agb_put(&full, s, l);
-            sal_pop(S, 1);
         }
     }
     sal_settop(S, 0);

@@ -213,6 +213,14 @@ static void test_basic(void)
     sal_pushinteger(S, 12);
     sal_pushtostring(S, -1);
     CHECK(strcmp(topstr(S), "12") == 0);
+    {
+        char tbuf[SAL_TEXTBUF];
+        size_t tlen = 0;
+        CHECK(strcmp(sal_totext(S, -1, tbuf, &tlen), "12") == 0 && tlen == 2);
+        CHECK(strcmp(sal_totext(S, -1, tbuf, NULL), "12") == 0);
+        sal_pushinteger(S, 99);
+        CHECK(strcmp(sal_totext(S, -1, tbuf, NULL), "99") == 0);
+    }
     sal_settop(S, top);
 
     /* native functions */

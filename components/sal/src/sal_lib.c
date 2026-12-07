@@ -354,11 +354,12 @@ static int s_rep(sal_State *S, int nargs)
     Buf b;
     if (nargs >= 3 && !isnil(ARG(3)))
         sep = sal_checklstring(S, 3, &seplen);
-    if (n <= 0) {
+    /* An empty result must return here: the loop below does not count as script instructions, so a large n would stop the script limits. */
+    if (n <= 0 || len + seplen == 0) {
         sal_pushlstring(S, "", 0);
         return 1;
     }
-    if ((len + seplen) != 0 && (uint64_t)n > 0x7fffff00u / (len + seplen))
+    if ((uint64_t)n > 0x7fffff00u / (len + seplen))
         salx_error(S, "resulting string too large");
     total = (size_t)n * len + (size_t)(n - 1) * seplen;
     salx_bufinit(S, &b);
@@ -1052,7 +1053,7 @@ static int s_format(sal_State *S, int nargs)
     salx_bufinit(S, &b);
     while (f < e) {
         char spec[24], out[512];
-        int n = 0, width = 0, prec = -1, left = 0, conv, olen;
+        int n = 0, width = 0, prec = -1, left = 0, digits, conv, olen;
         if (*f != '%') {
             salx_bufaddc(&b, *f++);
             continue;
@@ -1070,20 +1071,22 @@ static int s_format(sal_State *S, int nargs)
                 left = 1;
             spec[n++] = *f++;
         }
-        while (f < e && *f >= '0' && *f <= '9' && width < 100) {
+        /* At most two digits each for the width and the precision: this also keeps spec inside its buffer
+         * (1 + 5 flags + 2 + 1 + 2 bytes here, then at most 4 more for the conversion). */
+        for (digits = 0; f < e && *f >= '0' && *f <= '9' && digits < 2; digits++) {
             width = width * 10 + (*f - '0');
             spec[n++] = *f++;
         }
         if (f < e && *f == '.') {
             spec[n++] = *f++;
             prec = 0;
-            while (f < e && *f >= '0' && *f <= '9' && prec < 100) {
+            for (digits = 0; f < e && *f >= '0' && *f <= '9' && digits < 2; digits++) {
                 prec = prec * 10 + (*f - '0');
                 spec[n++] = *f++;
             }
         }
-        if (f >= e || width >= 100 || prec >= 100)
-            salx_error(S, "invalid conversion to 'format'");
+        if (f >= e || (*f >= '0' && *f <= '9'))
+            salx_error(S, "invalid conversion to 'format' (the width and the precision have at most 2 digits)");
         conv = (unsigned char)*f++;
         if (++arg > nargs)
             salx_error(S, "bad argument #%d to 'format' (no value)", arg);
@@ -1222,9 +1225,11 @@ static int t_unpack(sal_State *S, int nargs)
 {
     Table *t = argtable(S, nargs, 1);
     int64_t i = sal_optinteger(S, nargs, 2, 1), j = sal_optinteger(S, nargs, 3, (int64_t)t->alen), k;
+    ptrdiff_t room;
     if (i > j)
         return 0;
-    if ((uint64_t)j - (uint64_t)i >= (uint64_t)(S->stack_last - S->sp))
+    room = S->stack_last - S->sp;
+    if (room <= 0 || (uint64_t)j - (uint64_t)i >= (uint64_t)room)
         salx_error(S, "too many results to unpack");
     for (k = i;; k++) {
         pushv(S, salx_tgeti(t, k));

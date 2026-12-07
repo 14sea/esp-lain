@@ -1,6 +1,6 @@
 # esp-lain
 
-esp-lain is an agent harness that runs on an ESP32-S3 board. The board connects to the Claude API through Wi-Fi. No computer is necessary between the board and the API. The model operates the board through scripts in a small script language. You speak with the model through the USB serial port or through Bluetooth LE.
+esp-lain is an agent harness that runs on an ESP32-S3 board. The board connects to the Claude API through Wi-Fi. No computer is necessary between the board and the API. The DeepSeek API is a second possible provider. The model operates the board through scripts in a small script language. You speak with the model through the USB serial port or through Bluetooth LE.
 
 This project has its own script interpreter, HTTP client, JSON functions and harness. ESP-IDF supplies the hardware drivers, TLS, the Bluetooth stack and the file system.
 
@@ -10,13 +10,13 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.5. |
+| Board firmware (`firmware/agent`) | Version 0.8. |
 | Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, TCP, files. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
 | Memory of the model in flash, reset record | Complete. Tested on the board. |
 | Background tasks | Complete. Tested on the board. |
 | Conversation through Bluetooth LE | Complete. Tested with a second ESP32-S3 board as the bridge. Not tested with a telephone. |
-| Bridge firmware (`firmware/blebridge`) | Version 0.1. |
+| Bridge firmware (`firmware/blebridge`) | Version 0.2. |
 
 ## How the system operates
 
@@ -38,7 +38,8 @@ The conversation is in RAM only. A reset erases it.
 ## Security
 
 - The firmware contains no credentials, and it does not write credentials to flash. The Wi-Fi credentials and the API key are in RAM only. Send them again after each reset.
-- A script cannot read the API key. Refer to the warning about `reg` in "Board functions for scripts".
+- No script function gives the API key. But `reg` gives direct access to the hardware, and a script that uses it with bad intent can read the RAM. The sandbox is a protection against accidents. It is not a protection against a hostile script.
+- The key of one provider does not go to a different provider. The firmware erases the key when the new model has a different provider. The firmware and `tools/chat.py` do not accept a Claude key for a DeepSeek model, or the opposite.
 - The harness stops when the estimated cost gets to the spending cap. The default cap is 2 dollars.
 - A device that is paired through Bluetooth can do all that the USB port can do. Pair only your own devices.
 - For WPA2-Enterprise, the firmware does not examine the certificate of the authentication server.
@@ -60,11 +61,11 @@ Software:
 - ESP-IDF v5.3.2.
 - Python 3 with `pyserial`.
 - GCC, `make` and the OpenSSL development files, for the programs and the tests on the host computer.
-- A Claude API key. Each request to the API costs money.
+- A Claude API key or a DeepSeek API key. Each request to the API costs money.
 
 ## Start
 
-1. Put the API key in the file `secret/claude_api.txt`. The file can contain other text.
+1. Put the API key in the file `secret/claude_api.txt`. The file can contain other text. A DeepSeek key goes in `secret/deepseek_api.txt`.
 2. Copy `wifi.example.txt` to `secret/wifi.txt` and put your values in it. The file can contain a network with a password, a WPA2-Enterprise network, or the two. Remove the lines of a network that you do not have.
 3. Build the firmware and write it to the board:
 
@@ -90,7 +91,7 @@ The partition table has the application at `0x10000` (1.5 MB) and a 2 MB partiti
 
 ```sh
 python tools/chat.py                         # a conversation; Ctrl-C stops the current turn, Ctrl-D stops the program
-python tools/chat.py "your message"          # one message
+python tools/chat.py "your message"          # one message; Ctrl-C stops the turn on the board
 python tools/chat.py --reset "your message"  # starts a new conversation first
 python tools/chat.py --run 'return sys.info().uptime_s'   # runs a script without the model
 python tools/chat.py --status                # shows the status of the board
@@ -100,9 +101,9 @@ python tools/chat.py --wipe                  # deletes the memory files of the m
 | Option | Function |
 |---|---|
 | `--port <port>` | The serial port, or `socket://host:port` for a relay. The default is the only Espressif USB port. |
-| `--wifi-file <file>`, `--key-file <file>` | The credential files. The defaults are `secret/wifi.txt` and `secret/claude_api.txt`. |
+| `--wifi-file <file>`, `--key-file <file>` | The credential files. The defaults are `secret/wifi.txt` and `secret/claude_api.txt`. For a `deepseek-...` model, the default key file is `secret/deepseek_api.txt`. |
 | `--wifi auto\|home\|eap` | Selects the network when the Wi-Fi file contains two networks. The default (`auto`) uses the network that is in range. |
-| `--model`, `--effort`, `--cap` | Change the model, the effort and the spending cap in dollars. |
+| `--model`, `--effort`, `--cap` | Change the model, the effort and the spending cap in dollars. The name of the model selects the provider, for example `--model deepseek-flash`. |
 | `--run <script>` | Runs a script directly. It is free, because it does not use the API. Add `--net` if the script uses the network. |
 | `--reset`, `--wipe`, `--reboot` | Send the commands with the same names. Refer to "Commands of the firmware". |
 | `--timeout <seconds>` | The time without output after which the program stops a turn. The default is 180. |
@@ -117,7 +118,7 @@ A line that starts with `/` is a command. All other lines are messages for the m
 | `/wifi <ssid> <password>` | Sets a network with a password. The values are hexadecimal. |
 | `/eap <ssid> <identity> <password>` | Sets a WPA2-Enterprise network. The values are hexadecimal. |
 | `/key <key>` | Sets the API key. |
-| `/set model\|effort\|cap <value>` | Changes a setting. This clears the conversation and starts the script state again. |
+| `/set model\|effort\|cap <value>` | Changes a setting. This clears the conversation and starts the script state again. A model of a different provider also erases the API key. The cap is a number of dollars from 0.01 to 10000. |
 | `/status`, `/stats`, `/scan` | Show the status, the usage, and the networks in range. |
 | `/run <script>` | Runs a script directly. The script and its output do not go to the model. No network and no key are necessary. The output can have a maximum of 4096 bytes. |
 | `/reset` | Clears the conversation. The memory files stay. |
@@ -157,8 +158,8 @@ The platform can give the model a note with `ag_note()`. The harness puts the no
 |---|---|
 | `help([name])` | Gives the descriptions of all the functions that are not in the standard libraries, or of one function or one group. |
 | `millis()`, `sleep(ms)` | Time. The background tasks that are due run during `sleep`. |
-| `ctx.list()`, `ctx.get(i)`, `ctx.count()`, `ctx.stats()` | Show the stored conversation. |
-| `ctx.drop(i, j)` | Deletes messages. The harness does not accept a deletion that makes the conversation invalid. |
+| `ctx.list()`, `ctx.get(i [, limit])`, `ctx.count()`, `ctx.stats()` | Show the stored conversation. `ctx.get` cuts the text at `limit` bytes (default 2000). |
+| `ctx.drop(i [, j])` | Deletes message `i`, or messages `i` to `j`. The harness does not accept a deletion that makes the conversation invalid. |
 | `ctx.compact(summary)` | Replaces the full conversation with a summary when the script ends. |
 | `task.every(ms, fn [, name [, limit_ms]])` | Registers a periodic background task. |
 | `task.after(ms, fn [, name [, limit_ms]])` | Registers a background task that runs one time. |
@@ -193,6 +194,19 @@ A background task is a script function that the harness calls later, in the same
 - `fallbacks` is `"default"`.
 - Prompt caching is on. The harness sends the stored messages again byte for byte.
 
+### Other providers
+
+The name of the model selects the API host, the path and the prices for the cost estimate (`ag_provider()`).
+
+| Model name | Host | Path |
+|---|---|---|
+| `deepseek-...` | `api.deepseek.com` | `/anthropic/v1/messages` |
+| All other names | `api.anthropic.com` | `/v1/messages` |
+
+- The DeepSeek endpoint accepts the message format of the Claude API. The harness sends the same request to the two providers. DeepSeek ignores the fields that it does not know.
+- The cost estimate for DeepSeek uses the prices of the peak hours of 2026-12. In the other hours, the real cost is half of the estimate.
+- `api_host` and `api_path` in `ag_Config` select a different endpoint. The options `-H` and `-P` of the host program do the same.
+
 ## The board firmware
 
 `firmware/agent` is an ESP-IDF v5.3.2 project for the Freenove ESP32-S3-WROOM CAM board. The firmware connects to the API through Wi-Fi and TLS (`esp_tls` with the certificate bundle of ESP-IDF).
@@ -218,7 +232,8 @@ A background task is a script function that the harness calls later, in the same
 - A function that waits obeys the time limit of the script.
 - `fs.list([prefix])` gives a sorted list of file names. `fs.size(name)` gives the size of one file.
 - GPIO 19 and 20 (USB) and GPIO 22 to 37 (flash and PSRAM) are not available.
-- `reg.write` does not accept the eFuse registers, because a write to eFuse is permanent. It also does not accept the SPI0 and SPI1 registers. The registers of the USB serial port are not available.
+- `reg.write` does not accept the eFuse registers, because a write to eFuse is permanent. It also does not accept the SPI0 and SPI1 registers. The registers of the USB serial port are not available. These blocks prevent accidents only: other registers (for example DMA) can get to the same hardware.
+- Approximately each 50 ms, the firmware stops a script for one tick (10 ms). Thus other tasks can run. This also occurs between `sys.delay_us` waits.
 - The firmware has no camera driver. The model can write one with `i2c`, `pwm` and `reg`.
 
 WARNING: Be careful with `reg`. An incorrect address or value can cause a reset.
@@ -282,6 +297,7 @@ The firmware processes the lines from Bluetooth in the same way as the lines fro
 - The keys of a paired device stay in flash (NVS). The device connects again without a code, also after a reset.
 - After five failed pairings, the firmware does not accept new pairings. Send `/ble pair` on the USB port to accept them again. Paired devices can continue to connect.
 - A paired device cannot do a new pairing. Send `/ble forget` on the USB port first.
+- The firmware accepts only an encryption key of the full length (16 bytes).
 - The firmware closes a connection that is not authenticated in 30 seconds. There can be one connection.
 - The `/ble` commands that change something operate on the USB port only.
 
@@ -381,7 +397,6 @@ These features are not available:
 These behaviors are different:
 
 - `#t` is the length of the array part of the table.
-- `error` always adds the position of the script function that is running.
 - The compiler has these limits: 200 local variables and 60 upvalues in one function, 250 arguments in one call, and 100 nesting levels.
 
 String patterns obey the Lua 5.4 rules. These behaviors are different:
@@ -413,7 +428,7 @@ make test       # runs all the tests
 
 `make test` does these checks:
 
-1. It runs each script test three times: usual, with a garbage collection before each instruction (`-g`), and with the address and undefined-behavior sanitizers.
+1. It runs each script test three times: usual, with a garbage collection before each instruction (`-g`), and with the address and undefined-behavior sanitizers. A test passes only if the exit code is 0 and the output is the one line that shows success.
 2. It runs the limit tests and the error tests, and compares the exit code and the error message.
 3. It runs the C interface test. This test makes each memory allocation fail in turn. It makes sure that there is no crash and no memory leak.
 4. It runs the harness test (`tests/agent_test.c`). This test uses a simulated network connection. It does not connect to the API.
@@ -423,10 +438,10 @@ The harness can also run on the host computer with the real API:
 ```sh
 cd host
 make build/agent
-./build/agent [-k keyfile] [-m model] [-e effort] [-c cap_dollars] [message ...]
+./build/agent [-k keyfile] [-m model] [-e effort] [-c cap_dollars] [-H host] [-P path] [message ...]
 ```
 
-The default key file is `secret/claude_api.txt`. Each request costs money.
+The default key file is `secret/claude_api.txt`. For a DeepSeek model, give the key file: `-k ../secret/deepseek_api.txt -m deepseek-flash`. Each request costs money.
 
 ## Test of the interpreter on the board
 
@@ -510,6 +525,21 @@ Bluetooth (firmware 0.5, bridge 0.1). The two boards were 10 cm apart. The conne
 | The link breaks during the output of a script, and during a turn | Satisfactory. The board continued. The bridge connected again. |
 | A 200 ms background task during a conversation through Bluetooth | Intervals of 190 ms and more. One interval was 1.5 seconds while the board opened a connection to the API. |
 
+Comparison of two models (firmware 0.6, 2026-12-07, one run for each model, Bluetooth off). Claude is the primary model of this project. DeepSeek is the reference for the comparison. Each model did the same five tasks, each in a new conversation: free RAM and uptime, camera identity with the stored driver, CRC-32 of a text, a background task for 3 seconds, and a file with 200 prime numbers.
+
+| Item | `claude-opus-5-5` | `deepseek-flash` |
+|---|---|---|
+| Correct answers | 5 of 5 | 5 of 5 |
+| Requests | 14 | 13 |
+| Scripts (scripts with an error) | 9 (0) | 8 (0) |
+| Total time | 64 s | 39 s |
+| Time for one request: median (minimum to maximum) | 4.1 s (2.4 to 5.0) | 2.1 s (1.2 to 3.0) |
+| Output tokens | 2600 | 3300 |
+| Input tokens from the cache | 61% | 89% |
+| Estimated cost | 0.156 dollars | 0.005 dollars |
+
+The DeepSeek cost is the estimate with the peak prices. The tasks are short and easy, thus this comparison shows speed and cost. It does not show which model is better with a difficult task. `deepseek-v4-pro` also gave five correct answers, but it was slower than `deepseek-flash` (20 requests, 78 s) and its cost was 0.029 dollars.
+
 ## Limits
 
 - The conversation is in RAM only. Only the files in flash stay after a reset.
@@ -519,6 +549,10 @@ Bluetooth (firmware 0.5, bridge 0.1). The two boards were 10 cm apart. The conne
 - There can be one Bluetooth connection.
 - Input through Bluetooth is slow: a line of 3600 bytes takes approximately 3 seconds.
 - If the radio link is very slow, the firmware drops output after 2 seconds and reports the number of lost bytes.
+- If no program reads the USB port, the firmware drops the USB output and does not wait. When a program reads the port again, the first lines can be lost. `tools/chat.py` sends its first command again for this reason.
+- After a script stops at the memory limit, the global variables stay. If they use almost all the memory, the next scripts also stop. Send `/reboot` in that condition.
+- `/stop` does not stop a read from the network. If the network stalls during a request, `/stop` has an effect only after the read ends (a maximum of 180 seconds).
+- On the test board, a camera clock (XCLK) of 20 MHz into the OV2640 camera disturbs Wi-Fi: 10% to 50% of the packets were lost, and a request took 30 seconds or more. With 10 MHz, no packets were lost. The same signal on a pin that is not connected had no effect. Stop the clock when a script does not use the camera.
 
 We did not test these items:
 

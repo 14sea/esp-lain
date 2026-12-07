@@ -277,8 +277,10 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_ENC_CHANGE:
+        /* key_size: the two sides agree on the key length without protection, so an attacker between them
+         * could ask for a short key. Accept the full length only. */
         if (ev->enc_change.status == 0 && ble_gap_conn_find(ev->enc_change.conn_handle, &d) == 0 &&
-            d.sec_state.encrypted && d.sec_state.authenticated) {
+            d.sec_state.encrypted && d.sec_state.authenticated && d.sec_state.key_size == 16) {
             const uint8_t *a = d.peer_id_addr.val;
             if (s_pairing)
                 s_pair_fail = 0;
