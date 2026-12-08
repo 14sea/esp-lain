@@ -861,6 +861,183 @@ static void test_tasks(void)
     free(t1), free(t2), free(t3), free(late), free(stop);
 }
 
+/* ---- What the user does while the model or a task works: interrupt, remove the tasks, say more ---- */
+static ag_Agent *ctl_agent;
+static int ctl_calls, ctl_interrupt_at, ctl_stop_at, ctl_stopped;
+static int ctl_poll(void *ud)
+{
+    (void)ud;
+    ctl_calls++;
+    if (ctl_stop_at && ctl_calls == ctl_stop_at)
+        ctl_stopped = ag_tasks_stop_all(ctl_agent);     /* the platform does this in its poll function */
+    if (ctl_interrupt_at < 0)           /* interrupt as soon as a script runs */
+        return ctl_agent->in_script;
+    return ctl_interrupt_at && ctl_calls >= ctl_interrupt_at;
+}
+
+static const char *more_pending;
+static int more_calls;
+static size_t more_text(void *ud, char *buf, size_t cap)
+{
+    size_t n = more_pending ? strlen(more_pending) : 0;
+    (void)ud;
+    more_calls++;
+    if (n > cap)
+        n = cap;
+    if (n)
+        memcpy(buf, more_pending, n);
+    more_pending = NULL;
+    return n;
+}
+
+static int count_of(const char *hay, const char *needle)
+{
+    int n = 0;
+    for (; (hay = strstr(hay, needle)) != NULL; hay += strlen(needle))
+        n++;
+    return n;
+}
+
+/* The lines that wait for the model, as a string (the buffer of the harness has no 0 at the end) */
+static const char *tnote_of(ag_Agent *A)
+{
+    static char copy[2048];
+    size_t n = A->tnote.len < sizeof copy - 1 ? A->tnote.len : sizeof copy - 1;
+    if (n)
+        memcpy(copy, A->tnote.p, n);
+    copy[n] = 0;
+    return copy;
+}
+
+static void test_user_control(void)
+{
+    ag_Config c;
+    ag_Agent *A;
+    char *t1 = chunked(SSE_TEXT("one", 10, 2), 80), *t2 = chunked(SSE_TEXT("two", 10, 2), 80);
+    char *r1 = chunked(SSE_RUN("\"{\\\"code\\\": \\\"return 7\\\"}\"", 30), 80);
+    char *r2 = chunked(SSE_RUN("\"{\\\"code\\\": \\\"while true do end\\\"}\"", 30), 80);
+    const char *m, *o;
+    size_t l;
+
+    memset(&c, 0, sizeof c);
+    c.transport.open = t_open;
+    c.transport.write = t_write;
+    c.transport.read = t_read;
+    c.transport.close = t_close;
+    c.event = on_event;
+    c.now_ms = t_now;
+    c.sleep_ms = t_sleep;
+    c.api_key = "sk-test-KEY";
+    c.poll = ctl_poll;
+    c.more_text = more_text;
+    ctl_agent = A = ag_open(&c);
+    CHECK(A != NULL);
+
+    /* An interrupt stops one run of a task that repeats. The task stays and runs again, and the model gets no line. */
+    run(A, "n = 0 spin = true task.every(100, function() n = n + 1 while spin do end end, 'drv')");
+    net.clock += 150;
+    ctl_calls = 0, ctl_interrupt_at = 3;
+    ag_tasks_run(A);
+    CHECK(ctl_calls >= 3 && ag_tasks_count(A) == 1 && A->cur_task == 0);
+    ctl_interrupt_at = 0;
+    CHECK(strcmp(run(A, "spin = false return n"), "=> 1") == 0);
+    CHECK(A->tnote.len == 0);
+    CHECK(strcmp(run(A, "return task.log(true)"), "=> Background task \"drv\": the user interrupted one run; the task stays\n") == 0);
+    net.clock += 150;
+    ag_tasks_run(A);
+    CHECK(strcmp(run(A, "return n"), "=> 2") == 0);
+    /* The same in the sleep of a script: the script stops, the task stays. */
+    run(A, "spin = true");
+    ctl_calls = 0, ctl_interrupt_at = 4;
+    o = run(A, "sleep(500) return 'not here'");
+    CHECK(strstr(o, "stopped: interrupted by the user") != NULL && ag_tasks_count(A) == 1 && A->cur_task == 0);
+    ctl_interrupt_at = 0;
+    run(A, "spin = false task.log(true)");
+    /* A one-time task cannot run again: it goes, and the model gets a line. */
+    run(A, "spin = true task.after(10, function() while spin do end end, 'once')");
+    net.clock += 150;
+    ctl_calls = 0, ctl_interrupt_at = 3;
+    ag_tasks_run(A);
+    ctl_interrupt_at = 0;
+    run(A, "spin = false");
+    CHECK(ag_tasks_count(A) == 1);
+    CHECK(strstr(tnote_of(A), "Background task \"once\" was stopped: interrupted by the user\n") != NULL);
+
+    /* ag_tasks_stop_all: the tasks go at the next point where a task can start; a task that comes later stays. */
+    run(A, "task.every(100, function() end, 'b')");
+    CHECK(ag_tasks_stop_all(A) == 2 && ag_tasks_count(A) == 2);
+    run(A, "task.every(100, function() end, 'later')");
+    ag_tasks_run(A);
+    CHECK(ag_tasks_count(A) == 1 && A->stop_upto == 0);
+    CHECK(strncmp(run(A, "return task.list()"), "=> 4 later: ", 12) == 0);
+    CHECK(count_of(tnote_of(A), "was stopped: the user removed all background tasks\n") == 2);
+    CHECK(strcmp(run(A, "local k = 0 for _ in pairs(__tasks) do k = k + 1 end return k"), "=> 1") == 0);    /* the functions are gone too */
+    /* The request comes while a task runs: this run stops, and the model gets one line for the task, not two. */
+    run(A, "task.stop('later') spin = true task.every(100, function() while spin do end end, 'busy')");
+    net.clock += 150;
+    A->tnote.len = 0;
+    ctl_calls = 0, ctl_stop_at = 3, ctl_stopped = -1;
+    ag_tasks_run(A);
+    ctl_stop_at = 0;
+    CHECK(ctl_stopped == 1 && ag_tasks_count(A) == 0 && A->cur_task == 0 && A->stop_upto == 0);
+    CHECK(count_of(tnote_of(A), "Background task \"busy\" was stopped: the user removed all background tasks\n") == 1);
+    CHECK(count_of(tnote_of(A), "was stopped") == 1);
+    /* The same in the sleep of a script: the task goes, the script continues. */
+    run(A, "spin = true task.every(20, function() while spin do end end, 'busy2')");
+    ctl_calls = 0, ctl_stop_at = 4, ctl_stopped = -1;
+    o = run(A, "sleep(200) return 'script continues', spin");
+    ctl_stop_at = 0;
+    CHECK(strcmp(o, "=> script continues\ttrue") == 0 && ctl_stopped == 1 && ag_tasks_count(A) == 0);
+    /* Without tasks there is no request that waits. */
+    CHECK(ag_tasks_stop_all(A) == 0 && A->stop_upto == 0);
+
+    /* ag_tell: the line goes to the model with the lines about the tasks, and into the log. */
+    ag_tell(A, "The user sent /halt: 2 PWM outputs stopped.");
+    CHECK(strstr(run(A, "return task.log(true)"), "The user sent /halt: 2 PWM outputs stopped.\n") != NULL);
+    net_reset(4096);
+    net_add(t1);
+    more_calls = 0;
+    CHECK(ag_turn(A, "hello", 5) == 0);
+    m = messages_of(0, &l);
+    CHECK(strstr(m, "{\"type\":\"text\",\"text\":\"[harness] Background task \\\"once\\\" was stopped") == NULL);    /* tnote was emptied above */
+    CHECK(strstr(m, "The user sent /halt: 2 PWM outputs stopped.\"},{\"type\":\"text\",\"text\":\"hello\"}") != NULL);
+    CHECK(more_calls == 0);             /* no step with scripts: nothing to ask the platform */
+
+    /* What the user says during a turn goes into the message with the results of the scripts. */
+    net_reset(4096);
+    net_add(r1);
+    net_add(t2);
+    more_pending = "too loud,\nmake it \"quiet\"";
+    more_calls = 0;
+    CHECK(ag_turn(A, "play", 4) == 0);
+    CHECK(more_calls == 1 && more_pending == NULL);
+    m = messages_of(1, &l);
+    CHECK(strstr(m, "\"content\":\"=> 7\"},{\"type\":\"text\",\"text\":\"[harness] The user sent this while you worked:\"},"
+                    "{\"type\":\"text\",\"text\":\"too loud,\\nmake it \\\"quiet\\\"\"},{\"type\":\"text\",\"text\":\"[harness] request ") != NULL);
+    /* Nothing was said: the message has no such block. */
+    net_reset(4096);
+    net_add(r1);
+    net_add(t1);
+    more_calls = 0;
+    CHECK(ag_turn(A, "again", 5) == 0 && more_calls == 1);
+    m = messages_of(1, &l);
+    CHECK(count_of(m, "The user sent this while you worked") == 1);     /* only the one from the turn before */
+    /* The user interrupted the turn: the platform keeps the words, they are the next sentence. */
+    net_reset(4096);
+    net_add(r2);
+    more_pending = "stop that";
+    more_calls = 0;
+    ctl_interrupt_at = -1;
+    CHECK(ag_turn(A, "loop", 4) < 0);
+    ctl_interrupt_at = 0;
+    CHECK(more_calls == 0 && more_pending != NULL);
+    CHECK(strstr(events, "<RESULT:stopped: interrupted by the user>") != NULL && strstr(events, "<STATUS:interrupted>") != NULL);
+    more_pending = NULL;
+    ag_close(A);
+    ctl_agent = NULL;
+    free(t1), free(t2), free(r1), free(r2);
+}
+
 /* A script function of the platform that waits: it must see the time limit through ag_script_left. */
 static int f_wait(sal_State *S, int nargs)
 {
@@ -1016,6 +1193,7 @@ int main(void)
     test_exec();
     test_session();
     test_tasks();
+    test_user_control();
     test_provider();
     net_reset(1);
     if (failures)

@@ -34,8 +34,10 @@ static void hook(sal_State *S, void *ud)
     ag_Agent *A = ud;
     if (A->cfg.poll && A->cfg.poll(A->cfg.plat_ud)) {
         A->aborted = 1;
-        sal_abort(S, "interrupted by the user");
+        sal_abort(S, AG_MSG_INTERRUPT);
     }
+    if (A->stop_upto && A->cur_task && A->cur_task <= A->stop_upto)     /* the task that runs now must go too */
+        sal_abort(S, AG_MSG_STOP_ALL);
     if (A->deadline && A->cfg.now_ms(A->cfg.plat_ud) > A->deadline)
         sal_abort(S, "time limit exceeded");
 }

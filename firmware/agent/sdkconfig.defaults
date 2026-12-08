@@ -22,9 +22,15 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
 
-# One 1.5 MB app partition at 0x10000 (as in the "single app (large)" table of IDF) and a 2 MB partition for files
+# Two 3 MB application partitions (the first one at 0x10000) and a 4 MB partition for files; see partitions.csv
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Reset when a task keeps a CPU for 5 seconds (the idle task of that CPU cannot run). Without this, the watchdog only
+# writes a log line and the board stays stopped. After the reset, the reset record tells the model which script ran,
+# and the board starts in safe mode if a boot script or a background task ran. A usual long script does not cause
+# this: the interpreter gives the CPU away every 50 ms.
+CONFIG_ESP_TASK_WDT_PANIC=y
 
 # The certificate of api.anthropic.com is checked with the root certificate bundle that comes with IDF
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y

@@ -268,6 +268,17 @@ static void pwm_free(int slot)
 }
 
 /* pwm.start(pin, hz [, duty]) -> the frequency that was set. duty is 0.0 to 1.0, default 0.5. */
+int periph_pwm_stop_all(void)
+{
+    int i, n = 0;
+    for (i = 0; i < PWM_SLOTS; i++)
+        if (s_pwm_pin[i] >= 0) {
+            pwm_free(i);
+            n++;
+        }
+    return n;
+}
+
 static int f_pwm_start(sal_State *S, int nargs)
 {
     ledc_timer_config_t tc = {.speed_mode = LEDC_LOW_SPEED_MODE, .clk_cfg = LEDC_USE_APB_CLK};

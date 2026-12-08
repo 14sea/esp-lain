@@ -99,6 +99,23 @@ int board_check_pin(sal_State *S, int arg)
     return (int)pin;
 }
 
+static uint64_t s_out_pins;     /* the pins that gpio.mode made an output, for board_outputs_off */
+
+void board_outputs_off(int *pwm, int *pins, int *dma)
+{
+    int pin;
+    *pwm = periph_pwm_stop_all();
+    *dma = dma_stop_all();
+    *pins = 0;
+    for (pin = 0; pin <= 48; pin++)
+        if (s_out_pins >> pin & 1) {
+            gpio_set_direction(pin, GPIO_MODE_INPUT);       /* as gpio.mode(pin, "in") */
+            gpio_set_pull_mode(pin, GPIO_FLOATING);
+            ++*pins;
+        }
+    s_out_pins = 0;
+}
+
 /* gpio.mode(pin, "in" | "in_pullup" | "in_pulldown" | "out" | "off") */
 static int f_gpio_mode(sal_State *S, int nargs)
 {
@@ -106,9 +123,11 @@ static int f_gpio_mode(sal_State *S, int nargs)
     const char *m = sal_checklstring(S, 2, NULL);
     (void)nargs;
     gpio_reset_pin(pin);
+    s_out_pins &= ~(1ULL << pin);
     if (strcmp(m, "out") == 0) {
         gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT);    /* with input enabled: the written value can be read back */
         gpio_set_pull_mode(pin, GPIO_FLOATING);
+        s_out_pins |= 1ULL << pin;
     } else if (strcmp(m, "in") == 0) {
         gpio_set_direction(pin, GPIO_MODE_INPUT);
         gpio_set_pull_mode(pin, GPIO_FLOATING);
@@ -157,6 +176,8 @@ void board_setup_script(ag_Agent *A, sal_State *S, void *ud)
     ag_adddoc(A, "gpio.write", "(pin, value)", "value is 0, 1 or a boolean. The pin must be in \"out\" mode.");
     store_setup_script(A, S);
     periph_setup_script(A, S);
+    dma_setup_script(A, S);
+    chip_setup_script(A, S);
     sock_setup_script(A, S);
     store_run_boot(A);      /* last: the boot scripts can use all functions */
 }

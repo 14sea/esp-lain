@@ -8,6 +8,10 @@
  * The functions are kept in the global table __tasks (id -> function), because the interpreter has no registry.
  * Each run has its own time limit. A task that raises an error or passes its limit is removed; the model gets a line
  * about it in its next message. What a task prints goes to a log of limited size, which task.log() returns.
+ *
+ * An interrupt of the user (Ctrl-C) stops one run only: a task that repeats stays. A driver is a task that always runs,
+ * and the user must be able to stop a turn without the loss of the drivers. The platform removes tasks for the user
+ * with ag_tasks_stop_all.
  */
 #include <stdio.h>
 #include "ag_int.h"
@@ -113,11 +117,9 @@ static void log_line(ag_Agent *A, const char *line)
     A->tasklog_bol = 1;
 }
 
-/* A task was removed because it failed: write it to the log, and keep a line for the next message to the model */
-static void report(ag_Agent *A, const char *name, const char *kind, const char *msg)
+/* Write a line to the log, and keep it for the next message to the model */
+static void note_line(ag_Agent *A, const char *line)
 {
-    char line[320];
-    snprintf(line, sizeof line, "Background task \"%s\" was stopped: %s%.220s", name, kind, msg);
     log_line(A, line);
     if (A->tnote.len + strlen(line) + 1 > NOTE_MAX) {
         A->tnote_more++;
@@ -129,6 +131,21 @@ static void report(ag_Agent *A, const char *name, const char *kind, const char *
         A->tnote.oom = 0;
         A->tnote_more++;
     }
+}
+
+/* A task was removed: the model must know it */
+static void report(ag_Agent *A, const char *name, const char *kind, const char *msg)
+{
+    char line[320];
+    snprintf(line, sizeof line, "Background task \"%s\" was stopped: %s%.220s", name, kind, msg);
+    note_line(A, line);
+}
+
+void ag_tell(ag_Agent *A, const char *text)
+{
+    char line[320];
+    snprintf(line, sizeof line, "%.300s", text);
+    note_line(A, line);
 }
 
 /* ---- Functions that run inside a protected call ---- */
@@ -202,18 +219,25 @@ static void run_task(ag_Agent *A, ag_Task *t, int nested)
     if (!nested && A->cfg.script_mark)
         A->cfg.script_mark(A->cfg.plat_ud, NULL, 0, NULL);
     A->cur_task = 0;
+    t = find_id(A, id);         /* the function can stop or replace its own task */
     if (st != SAL_OK) {
         const char *msg = sal_tolstring(S, -1, NULL);
         char text[240];
-        if (st == SAL_ERRLIMIT && msg && strcmp(msg, "time limit exceeded") == 0)
-            snprintf(text, sizeof text, "%s (%d ms)", msg, (int)(A->deadline - t0));
-        else
-            snprintf(text, sizeof text, "%.200s", msg ? msg : "(error value is not a string)");
-        report(A, name, st == SAL_ERRLIMIT ? "" : "error: ", text);
+        if (st == SAL_ERRLIMIT && msg && strcmp(msg, AG_MSG_INTERRUPT) == 0 && t && t->period_ms) {
+            /* The user interrupted: only this run stops. (A one-time task cannot run again: its function is gone.) */
+            snprintf(text, sizeof text, "Background task \"%s\": the user interrupted one run; the task stays", name);
+            log_line(A, text);
+            st = SAL_OK;
+        } else {
+            if (st == SAL_ERRLIMIT && msg && strcmp(msg, "time limit exceeded") == 0)
+                snprintf(text, sizeof text, "%s (%d ms)", msg, (int)(A->deadline - t0));
+            else
+                snprintf(text, sizeof text, "%.200s", msg ? msg : "(error value is not a string)");
+            report(A, name, st == SAL_ERRLIMIT ? "" : "error: ", text);
+        }
     }
     A->deadline = saved;
     sal_settop(S, top);
-    t = find_id(A, id);         /* the function can stop or replace its own task */
     if (!t)
         return;
     t->runs++;
@@ -240,6 +264,26 @@ static int next_due(ag_Agent *A)
     return best <= t ? 0 : best - t > 1000000 ? 1000000 : (int)(best - t);
 }
 
+/* The work of ag_tasks_stop_all. Call it only when no task runs: it changes the table of the functions. */
+static void stop_all_now(ag_Agent *A)
+{
+    int i, upto = A->stop_upto;
+    A->stop_upto = 0;
+    for (i = 0; i < AG_MAX_TASKS; i++)
+        if (A->tasks[i].id && A->tasks[i].id <= upto) {
+            report(A, A->tasks[i].name, "", AG_MSG_STOP_ALL);
+            remove_task(A, &A->tasks[i]);
+        }
+}
+
+int ag_tasks_stop_all(ag_Agent *A)
+{
+    int n = ag_tasks_count(A);
+    if (n)
+        A->stop_upto = A->next_task_id;     /* a task that a script registers after this call stays */
+    return n;
+}
+
 /* Run the tasks that are due, each one at most one time, the earliest first */
 int ag_tasks_poll(ag_Agent *A, int nested)
 {
@@ -247,6 +291,8 @@ int ag_tasks_poll(ag_Agent *A, int nested)
     int pass, was_aborted = A->aborted;
     if (!A->S || A->cur_task)
         return -1;
+    if (A->stop_upto)
+        stop_all_now(A);
     for (pass = 0; pass < AG_MAX_TASKS; pass++) {
         int64_t t = now(A);
         int i, pick = -1;
@@ -257,6 +303,10 @@ int ag_tasks_poll(ag_Agent *A, int nested)
             break;
         done |= 1u << pick;
         run_task(A, &A->tasks[pick], nested);
+        if (A->stop_upto) {                 /* the request came while the task ran */
+            stop_all_now(A);
+            break;
+        }
         if (A->aborted && !was_aborted)     /* the user asked to stop while a task ran: the others wait */
             break;
     }
@@ -265,6 +315,8 @@ int ag_tasks_poll(ag_Agent *A, int nested)
 
 int ag_tasks_run(ag_Agent *A)
 {
+    if (A->stop_upto && A->S && !A->in_script && !A->cur_task)      /* also when an interrupt request waits */
+        stop_all_now(A);
     if (A->in_script || A->cur_task || ag_tasks_count(A) == 0)
         return next_due(A);
     if (A->cfg.poll && A->cfg.poll(A->cfg.plat_ud))     /* an interrupt request waits: do not start a task now */
@@ -494,7 +546,7 @@ void ag_task_open(ag_Agent *A)
 {
     A->tasklog_bol = 1;
     sal_register(A->S, "task", task_funcs);
-    ag_adddoc(A, "task.every", "(ms, fn [, name [, limit_ms]])", "Registers fn as a background task: the harness calls fn() every ms milliseconds (at least 10), also after this script has ended. Returns the id of the task. A task with the same name is replaced. One run of fn can take limit_ms (default 1000, at most 10000). A task does not run while another script runs, except when that script is in sleep(), so it can be late. If fn raises an error or passes its limit, the task is stopped and a [harness] line tells you. ctx.drop and ctx.compact are not available in a task.");
+    ag_adddoc(A, "task.every", "(ms, fn [, name [, limit_ms]])", "Registers fn as a background task: the harness calls fn() every ms milliseconds (at least 10), also after this script has ended. Returns the id of the task. A task with the same name is replaced. One run of fn can take limit_ms (default 1000, at most 10000). A task does not run while another script runs, except when that script is in sleep(), so it can be late. If fn raises an error or passes its limit, the task is stopped and a [harness] line tells you. An interrupt of the user stops one run only; the task stays. ctx.drop and ctx.compact are not available in a task.");
     ag_adddoc(A, "task.after", "(ms, fn [, name [, limit_ms]])", "As task.every, but fn runs one time, ms milliseconds from now.");
     ag_adddoc(A, "task.stop", "(id or name)", "Removes a task. Returns true if there was one.");
     ag_adddoc(A, "task.list", "()", "Returns one line for each task: id, name, period, limit, number of runs, time of the last run, time to the next run.");
@@ -506,4 +558,5 @@ void ag_task_close(ag_Agent *A)
     agb_free(&A->tasklog);
     agb_free(&A->tnote);
     memset(A->tasks, 0, sizeof A->tasks);
+    A->stop_upto = 0;
 }

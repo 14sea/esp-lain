@@ -132,6 +132,10 @@ typedef struct ag_Task {
     int runs, last_ms;          /* number of runs; time that the last run took */
 } ag_Task;
 
+#define AG_MSG_INTERRUPT "interrupted by the user"      /* error text of a script that the user stopped */
+#define AG_MSG_STOP_ALL "the user removed all background tasks"
+#define AG_MORE_MAX 4096        /* bytes of text of the user that one message can take in the middle of a turn */
+
 void ag_task_open(ag_Agent *A);                 /* registers task.* in a new script state */
 void ag_task_close(ag_Agent *A);
 /* Run the tasks that are due. nested = called from inside a script (its sleep). Returns ms to the next task, -1 = none */
@@ -171,6 +175,7 @@ struct ag_Agent {
     int cur_task;               /* Id of the task whose function runs now; 0 = none */
     char cur_name[24];
     int forget_id;              /* Argument of the protected call that removes a function from the table */
+    int stop_upto;              /* ag_tasks_stop_all was called: the tasks with an id up to this one must go; 0 = no request */
     int in_script;              /* A script of the run tool, the platform or a boot file runs now */
     ag_Buf tasklog;             /* What tasks printed, and the lines about stopped tasks */
     size_t tasklog_lost;        /* Bytes of older output that were dropped */

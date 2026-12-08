@@ -7,13 +7,16 @@
  *   /key <API key>
  *   /set model|effort|cap <value>            (cap: spending limit in US dollars; changing these clears the conversation)
  *   /status  /scan  /stats  /reset  /forget  /stop  /reboot
+ *   /halt                                    (removes all background tasks and stops the outputs that scripts started: PWM, output pins, DMA channels;
+ *                                             works at any time, also during a turn, and does not end the turn)
  *   /wipe                                    (deletes the memory files of the model in flash, and clears the conversation)
  *   /run <script>                            (runs a script directly, without the model; it uses the same script state)
  *   /ble [on|off|forget|pair]                (Bluetooth: state; the changes work on the USB port only)
  * The conversation is in RAM only. What the model wants to keep, it writes to files in flash ("memory/...");
  * /reset and /forget do not touch these files.
- * Any other line is text for the model. Ctrl-C (0x03) or /stop interrupts the current round, or the background task
- * that runs at that moment.
+ * Any other line is text for the model. If it comes while the model works, the model gets it at its next step (with the
+ * results of its scripts); if the turn ends first, the text starts the next turn. Ctrl-C (0x03) or /stop interrupts
+ * the current round, or the run of the background task that runs at that moment (the task stays; /halt removes tasks).
  *
  * Two tasks: the console task reads the serial port and Bluetooth; the agent task owns the script state and the conversation.
  * Everything that uses the script state runs in the agent task: turns, /run, /set, /reset, /wipe, /forget, /stats,
@@ -38,7 +41,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.8"
+#define VERSION "0.9"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -49,6 +52,14 @@ static volatile bool s_busy = true, s_interrupt;       /* busy from the start un
 static ag_Agent *s_agent;
 static char *s_note;                    /* what the model must hear about the last reset; freed when it is delivered */
 static volatile int s_ntasks;           /* number of background tasks, for /status (the console task must not touch s_agent) */
+static volatile bool s_halt;            /* /halt came; the agent task does the work (it owns the script state and the pin drivers) */
+
+/* Text that the user sent during a turn and that the model did not get yet. The console task adds to it, the agent task
+ * takes it. s_in_turn changes only with the lock held, so a line cannot come in after the agent task looked the last time. */
+#define MORE_CAP 4096                   /* the harness takes at most AG_MORE_MAX (4096) bytes for one message */
+static SemaphoreHandle_t s_more_lock;
+static char *s_more;                    /* from malloc; NULL = nothing waits */
+static bool s_in_turn;                  /* the agent task is in a turn of the model (or between two turns that follow directly) */
 
 /* configuration kept in RAM only */
 static char s_key[200];
@@ -80,11 +91,23 @@ static void out_raw(const char *s, size_t n)
     }
 }
 
-/* Output goes to the USB port and, if `ble` is set and a paired device listens, to Bluetooth too. */
-static void out_to(bool ble, const char *s, size_t n)
+/* Output goes to the USB port and, if `ble` is set and a paired device listens, to Bluetooth too.
+ * `line`: this is a status line. It must start at the start of a line, also when the text of the model is in the
+ * middle of one (the console task can send a status line at any time): the host finds status lines by their start. */
+static void out_to(bool ble, bool line, const char *s, size_t n)
 {
+    static bool mid_usb, mid_ble;       /* the last character that went out was not a line end */
     size_t i, run = 0;
+    if (!n)
+        return;
     xSemaphoreTake(s_out_lock, portMAX_DELAY);
+    if (line && mid_usb)
+        out_raw("\r\n", 2);
+    if (line && mid_ble && ble)
+        ble_write("\n", 1);
+    mid_usb = s[n - 1] != '\n';
+    if (ble)
+        mid_ble = mid_usb;
     for (i = 0; i < n; i++)         /* \n to \r\n, so a bare terminal also shows it correctly */
         if (s[i] == '\n') {
             out_raw(s + run, i - run);
@@ -99,7 +122,7 @@ static void out_to(bool ble, const char *s, size_t n)
 
 static void out(const char *s, size_t n)
 {
-    out_to(true, s, n);
+    out_to(true, false, s, n);
 }
 
 #define LINE_TAG "[lain] "           /* tools/chat.py and firmware/blebridge know this text too */
@@ -116,7 +139,7 @@ static void vsay(bool ble, const char *fmt, va_list ap)
         return;
     n = n > room ? room : n;
     buf[LINE_TAG_LEN + n] = '\n';
-    out_to(ble, buf, LINE_TAG_LEN + (size_t)n + 1);
+    out_to(ble, true, buf, LINE_TAG_LEN + (size_t)n + 1);
 }
 
 static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -172,11 +195,14 @@ static void sleep_ms(void *ud, int ms)
     vTaskDelay(pdMS_TO_TICKS(ms) ? pdMS_TO_TICKS(ms) : 1);
 }
 
+static void do_halt(char *reply, size_t rcap);
+
 static int poll_abort(void *ud)
 {
     static int64_t last;
     int64_t now = esp_timer_get_time();
     (void)ud;
+    do_halt(NULL, 0);               /* the harness calls this function between the steps of a script: a safe point */
     if (now - last > 50000) {       /* a long script gives up one tick every 50 ms, or the watchdog will complain */
         vTaskDelay(1);
         last = esp_timer_get_time();
@@ -228,14 +254,27 @@ static void on_event(void *ud, int ev, const char *s, size_t n)
     }
 }
 
+/* The first part of the text is different for each board (menuconfig: esp-lain, Board). */
 static const char PLATFORM[] =
+#if CONFIG_LAIN_BOARD_S3_UNKNOWN
+    "a board with an ESP32-S3 (dual core, 240 MHz), 8 MB PSRAM and 16 MB flash, FreeRTOS from ESP-IDF v5.3, "
+    "connected to the network by Wi-Fi. The firmware does not know which board this is: nothing is known about the "
+    "devices that are connected to the pins of the chip. GPIO 19 and 20 are the USB port, and GPIO 26 to 37 connect "
+    "the flash and the PSRAM; scripts cannot use these pins. A script can reach the "
+#else
     "a Freenove ESP32-S3-WROOM CAM board: ESP32-S3 (dual core, 240 MHz), 8 MB PSRAM, 16 MB flash, FreeRTOS from "
     "ESP-IDF v5.3, connected to the network by Wi-Fi. On the board there are an OV2640 camera, a microSD slot, a WS2812 "
     "RGB LED on GPIO 48 and an LED on GPIO 2. The camera has no driver in the firmware: its SCCB (I2C) bus is on SDA 4 "
     "and SCL 5, XCLK on 15, D0-D7 on 11, 9, 8, 10, 12, 18, 17, 16, VSYNC 6, HREF 7, PCLK 13. A script can reach the "
+#endif
     "hardware through the functions listed by help(): GPIO, I2C, ADC, PWM, WS2812, the peripheral registers of the "
-    "chip, TCP connections, and files. The interpreter has 2 MB of memory. Files written with fs.write stay in "
-    "flash (2 MB) after a reset, and files named boot/<name>.lua run at every start, so this is where drivers and "
+    "chip, memory and channels for DMA, TCP connections, and files. The firmware has no driver for I2S, SPI, UART, "
+    "pulse counters or the camera interface: a script can operate these peripherals of the chip through reg, and "
+    "the ones that move data with DMA through reg together with the dma functions. chip.info gives the numbers "
+    "that such a script needs (register addresses, clock and reset bits, signal numbers for the pins, GDMA): read "
+    "them there, because a number from memory can be incorrect, and an incorrect one gives no error. "
+    "The interpreter has 2 MB of memory. Files written with fs.write stay in "
+    "flash (4 MB) after a reset, and files named boot/<name>.lua run at every start, so this is where drivers and "
     "tools that should stay belong; nothing else survives a reset. Background tasks are in RAM too: a boot script "
     "must start the ones that should run after every reset, and after a reset that came while a background task "
     "ran, the board starts in safe mode. A background task is on time within about 10 ms while the board is idle, "
@@ -243,6 +282,92 @@ static const char PLATFORM[] =
     "board; the first message after such a reset starts with a [harness] note that shows the script. The person types on a serial terminal connected to the USB port of the board, or on a device connected over "
     "Bluetooth LE; the firmware handles that link, scripts cannot use Bluetooth. Credentials are held in "
     "RAM only, so a reset ends the session.";
+
+/* ---- Text from the user during a turn ---- */
+
+/* Console task. false = no turn runs, or there is no space: the caller answers "busy". */
+static bool more_add(const char *line, size_t len)
+{
+    bool ok = false;
+    xSemaphoreTake(s_more_lock, portMAX_DELAY);
+    if (s_in_turn) {
+        size_t have = s_more ? strlen(s_more) : 0;
+        char *p = have + len + 2 <= MORE_CAP ? realloc(s_more, have + len + 2) : NULL;
+        if (p) {
+            if (have)
+                p[have++] = '\n';          /* a second line before the model took the first one */
+            memcpy(p + have, line, len);
+            p[have + len] = 0;
+            s_more = p;
+            ok = true;
+        }
+    }
+    xSemaphoreGive(s_more_lock);
+    return ok;
+}
+
+/* For ag_Config.more_text: the harness makes the next message of a turn and asks if the user said something. */
+static size_t more_take(void *ud, char *buf, size_t cap)
+{
+    size_t n = 0;
+    (void)ud;
+    xSemaphoreTake(s_more_lock, portMAX_DELAY);
+    if (s_more) {
+        n = strlen(s_more);
+        if (n > cap)
+            n = cap;
+        memcpy(buf, s_more, n);
+        free(s_more);
+        s_more = NULL;
+    }
+    xSemaphoreGive(s_more_lock);
+    if (n)
+        say("queued message: the model gets it now");
+    return n;
+}
+
+/* Agent task, at the end of a turn. Returns the text that still waits (the caller frees it): it is the next sentence.
+ * NULL = nothing waits, and from this moment a new line of the user is not "during a turn". */
+static char *more_next(void)
+{
+    char *p;
+    xSemaphoreTake(s_more_lock, portMAX_DELAY);
+    p = s_more;
+    s_more = NULL;
+    if (!p)
+        s_in_turn = false;
+    xSemaphoreGive(s_more_lock);
+    return p;
+}
+
+/* ---- /halt ---- */
+
+/* Agent task only, and only at a point where no board function is in the middle of its work: between two messages,
+ * while the task waits for the network, and in poll_abort. The answer line goes to `reply` if the caller sends it
+ * later (after it cleared s_busy), and directly to the console if reply is NULL. */
+static void do_halt(char *reply, size_t rcap)
+{
+    static const char fmt[] = "halt: %d background task(s) removed, %d PWM output(s) stopped, %d output pin(s) are inputs again, "
+                              "%d DMA channel(s) stopped";
+    int tasks, pwm, pins, dma;
+    if (!s_halt)
+        return;
+    s_halt = false;
+    tasks = s_agent ? ag_tasks_stop_all(s_agent) : 0;
+    board_outputs_off(&pwm, &pins, &dma);
+    if (s_agent && (tasks || pwm || pins || dma)) {
+        char line[280];
+        snprintf(line, sizeof line,
+                 "The user sent the command /halt: all background tasks were removed (%d), all PWM outputs were stopped (%d), "
+                 "each pin that gpio.mode made an output is an input again (%d), and your DMA channels were stopped and reset (%d).",
+                 tasks, pwm, pins, dma);
+        ag_tell(s_agent, line);
+    }
+    if (reply)
+        snprintf(reply, rcap, fmt, tasks, pwm, pins, dma);
+    else
+        say(fmt, tasks, pwm, pins, dma);
+}
 
 static bool agent_start(void)
 {
@@ -258,6 +383,7 @@ static bool agent_start(void)
     c.poll = poll_abort;
     c.session_text = store_session_text;
     c.script_mark = store_mark_script;
+    c.more_text = more_take;
     c.api_key = s_key;
     c.model = s_model;
     c.effort = s_effort;
@@ -343,6 +469,8 @@ static void agent_command(char *line, char *reply, size_t rcap)
         } else {
             snprintf(reply, rcap, "setting changed");
         }
+    } else if (strcmp(argv[0], "/halt") == 0) {
+        do_halt(reply, rcap);       /* the console task set s_halt and sent this line to wake the agent task */
     } else if (strcmp(argv[0], "/reset") == 0) {
         if (s_agent)
             ag_reset(s_agent);
@@ -364,7 +492,7 @@ static void agent_command(char *line, char *reply, size_t rcap)
         memset(s_key, 0, sizeof s_key);
         snprintf(reply, rcap, "credentials and conversation erased from RAM");
     } else {
-        snprintf(reply, rcap, "error: use /run <script>, /set model|effort|cap <value>, /reset, /wipe, /forget or /stats");
+        snprintf(reply, rcap, "error: use /run <script>, /set model|effort|cap <value>, /reset, /wipe, /forget, /stats or /halt");
     }
 }
 
@@ -372,7 +500,25 @@ static void agent_command(char *line, char *reply, size_t rcap)
  * Returns the milliseconds until the next task is due, or -1. */
 static int agent_idle(void)
 {
+    do_halt(NULL, 0);
     return s_agent ? ag_tasks_run(s_agent) : -1;
+}
+
+/* One sentence of the user to the model. The checks before it are done. Returns what ag_turn returns. */
+static int model_turn(const char *text)
+{
+    ag_Stats before, after;
+    int rc;
+    if (s_note)         /* ag_note replaces a note that was not delivered, so this is safe to repeat */
+        ag_note(s_agent, s_note, strlen(s_note));
+    ag_stats(s_agent, &before);
+    rc = ag_turn(s_agent, text, strlen(text));
+    ag_stats(s_agent, &after);
+    if (s_note && after.requests > before.requests) {       /* a request with the note got an answer */
+        free(s_note);
+        s_note = NULL;
+    }
+    return rc;
 }
 
 static void agent_task(void *arg)
@@ -397,6 +543,7 @@ static void agent_task(void *arg)
     say("esp-lain %s ready. Credentials live in RAM only: send /wifi (or /eap) and /key.", VERSION);
     for (;;) {
         int wait = -1;
+        do_halt(NULL, 0);
         if (s_agent) {
             /* Nothing else runs now: this is the time for the background tasks. A /stop that came while nothing ran
              * is not meant for the task that starts next. */
@@ -431,16 +578,19 @@ static void agent_task(void *arg)
             } else if (!agent_start()) {
                 snprintf(reply, sizeof reply, "error: cannot start the agent (out of memory or bad model/effort name)");
             } else {
-                ag_Stats before, after;
+                char *more;
                 int rc;
-                if (s_note)         /* ag_note replaces a note that was not delivered, so this is safe to repeat */
-                    ag_note(s_agent, s_note, strlen(s_note));
-                ag_stats(s_agent, &before);
-                rc = ag_turn(s_agent, msg, strlen(msg));
-                ag_stats(s_agent, &after);
-                if (s_note && after.requests > before.requests) {       /* a request with the note got an answer */
-                    free(s_note);
-                    s_note = NULL;
+                xSemaphoreTake(s_more_lock, portMAX_DELAY);
+                s_in_turn = true;       /* from now, a line of the user waits for the model and is not refused */
+                xSemaphoreGive(s_more_lock);
+                rc = model_turn(msg);
+                /* The user said more, and the model did not get it during the turn: the text came after the last step, or
+                 * the turn failed or was interrupted. It is the next sentence, and the board stays busy until it is done. */
+                while ((more = more_next()) != NULL) {
+                    s_interrupt = false;
+                    say("queued message: it starts the next turn");
+                    rc = model_turn(more);
+                    free(more);
                 }
                 snprintf(reply, sizeof reply, "%s", rc == 0 ? "done" : "failed");
             }
@@ -527,6 +677,21 @@ static void command(char *line, bool from_ble)
         status();
     } else if (strcmp(argv[0], "/stop") == 0) {
         s_interrupt = true;
+    } else if (strcmp(argv[0], "/halt") == 0 && argc == 1) {
+        /* The agent task does the work. If it works now, it sees the flag at its next safe point; if it waits for a
+         * message, this line wakes it. */
+        s_halt = true;
+        if (!s_busy) {
+            char *copy = malloc(6);
+            if (copy) {
+                memcpy(copy, "/halt", 6);
+                s_busy = true;
+                if (xQueueSend(s_msgs, &copy, 0) != pdTRUE) {
+                    free(copy);
+                    s_busy = false;
+                }
+            }
+        }
     } else if (strcmp(argv[0], "/reboot") == 0) {
         say("restarting");
         vTaskDelay(pdMS_TO_TICKS(100));     /* let the line go out */
@@ -602,7 +767,7 @@ static void command(char *line, bool from_ble)
         int n = net_scan(scan_cb, NULL);
         say("scan done %d", n);
     } else {
-        say("error: unknown command. /status /scan /wifi /eap /key /set /stats /run /reset /wipe /forget /stop /reboot /ble");
+        say("error: unknown command. /status /scan /wifi /eap /key /set /stats /run /reset /wipe /forget /stop /halt /reboot /ble");
     }
 }
 
@@ -652,7 +817,10 @@ static void feed(Input *in, const char *buf, int n)
         } else if (in->len) {
             char *copy;
             if (s_busy) {
-                say("busy: wait for the current turn or send /stop");
+                if (in->line[0] != '/' && more_add(in->line, in->len))
+                    say("queued: the model gets this message at its next step");
+                else
+                    say("busy: wait for the current turn or send /stop");
             } else if ((copy = malloc(in->len + 1)) != NULL) {
                 memcpy(copy, in->line, in->len + 1);
                 s_busy = true;
@@ -693,6 +861,7 @@ void app_main(void)
     usb_serial_jtag_driver_config_t ucfg = {.rx_buffer_size = 8192, .tx_buffer_size = 8192};
     usb_serial_jtag_driver_install(&ucfg);
     s_out_lock = xSemaphoreCreateMutex();
+    s_more_lock = xSemaphoreCreateMutex();
     s_msgs = xQueueCreate(1, sizeof(char *));
     /* The agent task first: its stack is one large block of internal RAM, and Wi-Fi leaves no block of this size. */
     TaskHandle_t agent = NULL;

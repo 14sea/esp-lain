@@ -1,0 +1,6 @@
+# A board with an ESP32-S3, 16 MB flash and 8 MB octal PSRAM, when the hardware around the chip is not known.
+# The model gets no facts about the devices on the pins and must find them.
+# Use this file after sdkconfig.defaults, with a build directory and an sdkconfig of its own:
+#   idf.py -B build-s3unknown -D SDKCONFIG=build-s3unknown/sdkconfig \
+#          -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3unknown" build
+CONFIG_LAIN_BOARD_S3_UNKNOWN=y

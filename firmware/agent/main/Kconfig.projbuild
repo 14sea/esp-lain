@@ -1,0 +1,20 @@
+menu "esp-lain"
+
+    choice LAIN_BOARD
+        prompt "Board"
+        default LAIN_BOARD_FREENOVE_S3_CAM
+        help
+            Selects the description of the board in the system prompt. The model reads this text at the start of
+            each conversation. The firmware code is the same for all boards.
+
+        config LAIN_BOARD_FREENOVE_S3_CAM
+            bool "Freenove ESP32-S3-WROOM CAM"
+
+        config LAIN_BOARD_S3_UNKNOWN
+            bool "ESP32-S3 with 16 MB flash and 8 MB PSRAM; the hardware around the chip is not known"
+            help
+                The prompt tells the model that nothing is known about the devices on the pins of the chip.
+                Use this to let the model find the devices.
+    endchoice
+
+endmenu

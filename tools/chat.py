@@ -332,7 +332,8 @@ def interactive(b):
                 b.link = None
     t = threading.Thread(target=reader, daemon=True)
     t.start()
-    print("type a message; /status /stats /reset /wipe /stop; Ctrl-C interrupts a turn, Ctrl-D quits")
+    print("type a message (also while the model works: it gets the message at its next step); "
+          "/status /stats /reset /wipe /stop /halt; Ctrl-C interrupts a turn, Ctrl-D quits")
     while True:
         try:
             text = input()
@@ -365,6 +366,9 @@ def main():
     ap.add_argument("--run", action="append", metavar="SCRIPT", default=[],
                     help="run a sal script on the board without the model (no Wi-Fi, no key, no cost); can be repeated")
     ap.add_argument("--net", action="store_true", help="with --run: send the Wi-Fi credentials first, for scripts that use the network")
+    ap.add_argument("--halt", action="store_true",
+                    help="remove all background tasks and stop the outputs that scripts started (PWM, output pins), and exit; "
+                         "this works during a turn too and does not end it")
     ap.add_argument("--reboot", action="store_true", help="restart the board (this erases the credentials in its RAM) and exit")
     ap.add_argument("--reset", action="store_true", help="clear the conversation first (the memory files in flash stay)")
     ap.add_argument("--wipe", action="store_true", help="delete the memory files of the model in flash, clear the conversation, and exit")
@@ -385,6 +389,10 @@ def main():
         b.link_up(args.passkey)
     if args.status:
         print(b.status())
+        return
+    if args.halt:
+        got = b.ask("/halt", "halt:", timeout=15.0)
+        print(got[-1] if got else "the board did not answer")
         return
     if args.reboot:
         b.ask("/reboot", "restarting")

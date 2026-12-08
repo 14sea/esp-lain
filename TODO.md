@@ -1,0 +1,169 @@
+# TODO
+
+Ideas to analyze and then do. Most of them come from a comparison with seven similar projects (list at the end). An item that is not marked as decided or done needs a short analysis first.
+
+**Main goal:** lain finds the peripherals on its own and makes the drivers for them. Section A serves this goal and comes first.
+
+On 2026-12-08 the list was compared with the code. The facts in the items are corrected. A line that starts with *Proposal* is an opinion from that comparison: the owner did not decide on it yet.
+
+**Weak point of this list:** it shows what other projects have. It does not show where lain has problems. In the test of 2026-12-07 the model already wrote an OV2640 driver, stored it in `lib/`, added a boot script and wrote the facts into its memory index. No item of this list was necessary for that. Thus A0 comes first, and its result sets the sequence of the other items.
+
+## Proposed sequence
+
+Sequence that the owner approved on 2026-12-08, after the first A0 test:
+
+1. Done: A0 (first test), D6, B1. A2 and A3 are removed.
+2. Done: D4 (the partition table) and D1 (the setting): first on the second test board, then on the first board.
+3. Done: A7, first step: a general buffer that DMA can use (the group `dma`). In the test, lain made the I2S drivers for the speaker and the microphone itself, after a person gave it the correct clock bit and signal numbers. No I2S function is necessary in the firmware.
+4. Done: the test on the same board (the results are below A7).
+
+5. Done (the owner approved this sequence on 2026-12-08): the chip facts for the model (`chip.info`, see below A7); the first board (Freenove) has the new partition table and firmware 0.9; commit.
+
+Not in this sequence yet: the watchdog for the agent task (D1), A9 (pictures), A10 (second I2C bus).
+
+## A. Find and drive peripherals
+
+What the board can do now: `gpio`, `i2c` (with `i2c.scan`; one bus only, `I2C_NUM_0`), `adc`, `pwm`, `ws2812`, `reg` (peripheral registers), `sys.delay_us` and `sys.micros` (exact short delays, so a script can make slow signals on a pin), and background tasks that start on a timer. There is no SPI, UART, RMT receive, PCNT, I2S or camera (LCD_CAM) function, and a script cannot use interrupts or DMA.
+
+- [ ] **A0. Baseline test with a device that lain does not know.** Connect a device to the board and tell lain only that something is connected. Record where it stops or makes an error: the search, the bus functions, the timing, the storage of the driver, the next conversation. This needs a person who connects hardware to the test board. Do this before the other items of this section.
+
+  **Result of the first test (2026-12-08).** Board: a "xiaozhi" kit (ESP32-S3, SSD1306 display 128x32 on I2C, I2S microphone, I2S amplifier with a speaker, 3 buttons, a WS2812 LED). Firmware: build `sdkconfig.s3unknown`, where the prompt gives no facts about the devices. 25 requests, $0.96, 3 turns of the person. The board did not reset, and the model did not use `reg.write`.
+  - *Found without help:* the display. The model tried each pair of pins as an I2C bus and found address 0x3C in the fourth request. It also found that GPIO 48 has a load, but could not tell what it is.
+  - *Not found without help:* the microphone, the amplifier and the buttons. These devices do not drive a pin while nothing operates them, so no electrical test shows them. The model said this correctly ("no other pin is driven by a device").
+  - *After it got the pin list of the old firmware,* it confirmed each device with its own test: the buttons with a background task that records each press; the microphone with PWM signals as the two clocks (the data pin then was active approximately 40% of the time, which agrees with 24 data bits in a frame of 64); the speaker with PWM clocks and a PWM tone on the data pin (the person heard it).
+  - *It needs a person* for all that only eyes and ears can tell. Its first display setup was for 64 rows on a panel with 32 rows, and it could not know that the picture was wrong. It asked one clear question at a time, and it used the display to label its own test steps.
+  - *Where it stopped:*
+    - No I2S function, and I2S data on this chip moves through DMA only: no recording and no playback. The speaker makes loud tones only, with no volume control. (A7: this is the first real case for a DMA buffer or an I2S function.)
+    - There are 4 PWM outputs. The microphone clocks (2) and the speaker (3) cannot run at the same time.
+    - The person could not send "too loud" while a turn ran. The message had to wait for the end of the turn. (B1)
+    - Two times the model ended a turn with a background task that still drove a device (a probe on GPIO 48, a beep on the speaker). Nothing was damaged. (D6) Correction: the first version of this line said that the person has no way to stop such a task without the model. That was wrong: `/run task.stop("name")` operates while the board is idle. What was missing: a way that operates during a turn, and one that also stops the outputs (a task that is removed while its PWM tone is on leaves the tone on).
+    - The model drove a pin high for 1 second to examine it and did not first make sure that the pin was not connected to ground. We measured this afterwards: it was not. A pin report (A4) or a rule in the prompt can make this safer.
+  - *The LED:* the model gave its driver the usual colour sequence (green, red, blue) without a test. The person confirmed later that it is correct.
+  - *After a reset:* the boot script of the model loaded the three drivers, and the board was not in safe mode. Then we started a new conversation with one sentence ("show hello on the display, change the LED colour for each button") and no word about drivers or pins. The model did not search again: it listed the files, read the boot script and two drivers, and did the task with them. 3 requests, $0.04. It knew the display functions from its memory index and did not read that driver. The person confirmed the result: the display showed "hello", and each of the three buttons gave a different LED colour.
+  - *What this means for the list:* A1 is confirmed and is more important than we thought: a device that does not identify itself must be in a board profile. The first step is done (a board choice in menuconfig, `firmware/agent/main/Kconfig.projbuild`). A2 and A3 came by themselves again (`lib/`, `boot/`, memory index), and the new conversation showed that this is sufficient (25 requests for the first search, 3 requests for the later task). The owner removed A2 and A3 from the list (2026-12-08; see "Not taken"). A7 (I2S with DMA) and B1 go up.
+- [ ] **A1. Board profile.** Most of this is already in the system prompt: the text `PLATFORM` (`firmware/agent/main/main.c`, line 231) gives the camera pins, the WS2812 on GPIO 48, the LED on GPIO 2 and the microSD slot. The remaining work: (1) add the facts that are not there: the microSD pins (CLK 39, CMD 38, D0 40), the pins that set the start mode (0, 3, 45, 46), the UART0 pins (43, 44); (2) analyze if these facts must move from the firmware into a file in flash, so that a different board does not need a new firmware. (Similar: `atiti/espclaw` `board_profile.c`, `esp32-agent` `boards.rs`.)
+  - *From the tests of 2026-12-08:* this item is more important than we thought. A0: a device that does not identify itself cannot be found; a person must give the pins. A7: the model also needs facts of the chip (clock bits, signal numbers); `chip.info` now gives them. The facts of the board (which device is on which pin) are still only in the text `PLATFORM` and in the memory file of the model.
+- [ ] **A4. Hardware leases.** A task claims the pins and buses that it uses. The harness refuses a second claim on the same pin and frees the claims when the task stops or is removed. This becomes necessary when several drivers run as background tasks. (ESP-Claw `claw_hw_registry`, `cap_lua_hw.c`.)
+  - *Proposal: make this smaller.* There is one interpreter and one model. A task is a function, and the harness does not know which pins it uses unless the task says so. First add a function that shows the condition of each pin (I2C, PWM, WS2812, ADC, GPIO mode): the C code already has this data. Add leases only if A0 or later tests show conflicts.
+- [ ] **A5. Start a task on an event.** For example, a GPIO edge starts a task. The README "Limits" section says that this is not possible now. A simple rule can also start a script without a call to the model. (ESP-Claw `claw_event_router.c` with JSON rules; `esp32-agent` scheduled scripts in `sched.rs`; `xiaoclaw` cron jobs in a JSON file.)
+  - *Proposal: change the aim.* A task runs only when the harness looks for due tasks, so it starts 10 ms to 2 seconds after the edge. The useful part is in C: count the edges and record their times, and let the task read them later. This is the same work as PCNT and RMT receive in A7.
+  - "A script without a call to the model" exists already: `task.every` does this.
+  - Not possible now, and a design question: a task cannot send text to the person and cannot start a turn of the model. A turn costs money, so this needs a rule together with the spending cap.
+- [ ] **A6. A log that the model can read.** Put the ESP-IDF log lines (for example driver errors) into a ring buffer, and add a function such as `sys.log()`. The model then sees why its driver failed. (`atiti/espclaw` `log_buffer.c`, tool `system.logs`.)
+  - Now these lines (level "warning" and above) go to the USB console only. The person sees them, the model does not.
+  - Internal RAM is short: put the buffer into PSRAM. The log function is called from many tasks, some with small stacks, so it needs a lock and must not use much stack.
+- [ ] **A7. Missing bus functions.** Analyze which of SPI master, UART, RMT receive, PCNT, I2S and the camera interface (LCD_CAM with DMA) must be in C, and which ones the model can make with `reg`. Earlier decision: hard timing, DMA and interrupts stay in C; register setup and protocol logic go into scripts.
+  - *Proposal: ask a different question.* Not "which buses do we write in C", but "which small set of general functions lets the model write these drivers itself". A bus driver in C is a driver that we make. A general function serves the main goal.
+  - From the chip manual, not tested on the board: with `reg` and polling, a script can probably operate SPI2 and SPI3 (64 bytes for each transfer without DMA), UART1 and UART2 (FIFO of 128 bytes; a late task loses data), PCNT (read the counter) and RMT receive (the memory of the channels). All of them need the clock gates and the GPIO matrix, which `reg` can get to. A script can also make slow SPI and 1-Wire signals with `gpio` and `sys.delay_us`.
+  - What a script cannot do at all: DMA (it has no buffer with a known address and cannot read RAM) and interrupts. Candidates for general functions: a buffer that DMA can use, with functions to read and write it; the edge record of A5.
+  - Decided by the owner on 2026-12-08: first give lain a general buffer that DMA can use, and let it make the I2S setup itself with `reg`. Add an I2S function to the firmware only if that does not work: the limit is 3 dollars of model cost without a sound whose volume lain can set. The first target is the microphone and the speaker of the board of the A0 test.
+  - Done on 2026-12-08 (firmware 0.9, not committed): the group `dma` (`firmware/agent/main/dma.c`). `dma.alloc` gives internal RAM with an address (approximately 27 KB in total), with `read`, `write`, `read32` and `write32` that stay inside these blocks. `dma.claim` gives a GDMA channel from the allocator of ESP-IDF, because TLS takes channels too. `/halt` stops the channels. Tested without the model: a memory-to-memory transfer that a script set up with `dma` and `reg`.
+  - **Test with the model on 2026-12-08** (the board of the A0 test, new conversation, 35 requests, 1.28 dollars of the 3.00 dollar limit; the log is `secret/a0-2026-12-08/a7-run1.txt`). Result: satisfactory, so no I2S function goes into the firmware.
+    - *Speaker:* lain wrote `lib/speaker_i2s.lua` (I2S0 transmit, 15625 Hz, a tone buffer that GDMA plays again and again, 10 volume levels). The person heard the three test tones.
+    - *Microphone:* lain wrote `lib/mic_i2s.lua` (I2S1 receive, 8 KB with GDMA, level in dBFS). A quiet room gave approximately -75 dBFS. Three claps by the person gave peaks near 0 dBFS.
+    - *After a reset, without the model:* the boot script loaded the two drivers. A 440 Hz tone at level 2 increased the microphone level from -72 to -62 dBFS.
+    - *Where it failed (requests 1 to 11, 0.51 dollars, no sound):* lain used incorrect numbers from its memory: bit 3 as the clock bit of I2S0 (correct: 4), and the GPIO matrix signals 12 to 14 and 17 to 19 (correct: 22, 24, 25 for I2S0). It could not find these errors itself: a peripheral without a clock reads 0, and an incorrect signal number gives no error. It then recorded an incorrect cause in its memory file ("the I2S0 registers read 0"). With the correct numbers from the ESP-IDF headers (given by the person), sound came after 4 requests (0.07 dollars).
+    - *What it found itself:* the size field of a descriptor has 12 bits (4096 became 0), and the data of the microphone can be in one or the other of the two 32-bit words of a frame.
+    - No reset of the board in the full test. The model's own old note in the memory file ("no I2S: cannot record or play") did not stop it: it read the help of the `dma` functions first.
+  - *From this test, done on 2026-12-08 (firmware 0.9):* the function `chip.info` (`firmware/agent/main/chip.c`) gives the model the facts of the chip that it cannot measure and does not remember correctly: for 16 peripherals the base address, the clock and reset bits, the GPIO matrix signal numbers and the GDMA peripheral number; `"pins"` tells how to connect a signal to a pin; `"gdma"` gives the channel registers and the descriptor format. All numbers come from the macros of the ESP-IDF headers. The text uses context only when the model calls the function; the system prompt has one sentence about it. Tested without the model (a UART1 loopback that uses only these numbers). Not tested: if the model calls `chip.info` before it uses a peripheral, and how many requests it then needs for the same I2S task.
+  - *Seen in this test:* the two drivers keep their DMA blocks (approximately 21 KB) after use, so the free internal RAM goes from 65 KB to 43 KB. TLS still operated. `/halt` stops the channels but does not free the blocks.
+  - Not done: memory in PSRAM for DMA (it needs alignment and cache control; with it, a recording can be longer than approximately 0.8 seconds). Interrupts: a script can only look at the status bits again and again.
+- [ ] **A8. Virtual board for host tests.** Fake I2C devices and pins in the host build, so that we can test the "find and drive" flow without a board. Lower priority. (`esp32-agent` `crates/agent-sim`, `virtual_board.rs`.)
+  - *Proposal: last, or not at all.* The boards are available, each run with the model costs money, and such a test examines the model more than the harness.
+- [ ] **A9. Pictures for the model.** (New.) The camera is the main device on this board, but a tool result can contain text only. If a script gets a frame, the model cannot see it. The OV2640 can give JPEG data, so the harness needs a way to put such data into the conversation as an image block. This needs the frame capture of A7 first. Analyze the size of a frame against the memory of the conversation and the cost.
+- [ ] **A10. A second I2C bus.** (New.) `i2c.setup` operates one bus (`I2C_NUM_0`) and keeps one device handle. The camera uses pins 4 and 5. A driver task for a sensor on other pins and a camera task then change the bus setup of each other all the time. The chip has two I2C controllers. Analyze: a bus number as a parameter, or a handle that `i2c.setup` returns.
+
+## B. Harness loop
+
+- [x] **B1. Messages during a run.** When the user sends a message while the model works, put it into the conversation at the next step, and do not wait for the end of the turn. (ESP-Claw `claw_core_agent_loop.c`, lines 18 to 90.) Before, the firmware answered "busy" and dropped the line.
+  - Done on 2026-12-08 (firmware 0.9, not committed). The firmware keeps the text (4094 bytes at most). The harness asks for it when it makes the message with the results of the scripts (`more_text` in `ag_Config`), and puts it there after a `[harness]` line. If the turn ends or is interrupted first, the text starts the next turn, and the board stays busy until that turn ends. Tested on the board (README, "Test results on the board").
+  - Not done: a message cannot interrupt a script of the model that runs. It waits until the script ends. `/stop` then the message, or the message then `/stop`, gives that effect.
+- [ ] **B2. Loop detection.** If the model sends the same script again and again, put a warning into the `[harness]` line, and stop after more repeats. (`zenclaw` `agent/src/core/tool_loop.rs`: warning, critical and stop at 10, 20 and 30.)
+  - Low priority: the spending cap already stops a loop, and we did not see a loop in the tests.
+- [ ] **B3. Total retry time.** The waits are already limited: 4 attempts, and a `retry-after` value counts up to 120 seconds only (`ag_loop.c`, line 391; `ag_api.c`, line 336). Thus the waits of one request are 6 minutes at most, and `/stop` ends a wait. The gap is the read from the network: one attempt can stall for 180 seconds, and `/stop` has no effect during that time (README "Limits"). The read loop already waits in steps of 1 second or less (`firmware/agent/main/net.c`, `tls_read`), so a check for the stop request there is a small change. Do this, and do not add a total time. (`esp32-agent` `llm.rs`, lines 192 to 360.)
+- [ ] **B4. Plan with checks.** A `sal` helper that runs a list of steps, compares each result with an expected value, and stops at the first difference. Optional. (`mimiclaw` tool `run_plan`.)
+  - *Proposal: remove this item.* The model can write this in a script of ten lines when it needs it.
+- [ ] **B5. Keep the TLS connection open.** (New.) Each request opens a new connection, and the handshake takes 1 to 2 seconds on the board. A driver session has many short requests (14 to 20 in the tests), so this time is a large part of each step. A background task is also up to 2 seconds late during the handshake. Analyze: keep one connection for the next request, and open a new one when the server closed it.
+
+## C. Firmware
+
+- [ ] **C1. OTA update with rollback.** The new image must confirm itself after a good start, otherwise the old image starts again. The application partition is about 87% full, so this needs a new partition table. (`atiti/espclaw` `ota_manager.c`.)
+  Open points before any work:
+  - The boot loader must have the rollback function (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, not set now). `tools/flash_remote.sh` writes only the application, and the boot loader on the test board is from an older project. Thus a new boot loader must go to the board through USB one time.
+  - The table needs an `otadata` partition (see D4).
+  - Where does the new image come from, and who can send it? The board has no network service, and a person who can send an image has full control.
+  - Credentials are in RAM only. After the restart into the new image, the board has no Wi-Fi and no key until a host sends them. Thus "a good start" cannot mean "the API answers". And a host is always there after a restart: if it is on USB, it can write the flash directly. OTA helps only when the host has Bluetooth only.
+  - *Proposal: low priority.* Only keep space for it in the partition table (D4).
+
+## D. Open decisions
+
+Each item has a recommendation. The owner did not decide yet.
+
+- [x] **D1. Reset on a task watchdog timeout** (the setting is on since 2026-12-08, firmware 0.9; the watchdog for the agent task is still open, see the limit below) (`CONFIG_ESP_TASK_WDT_PANIC`, `firmware/agent/sdkconfig.defaults`). Now the watchdog only writes a log line, so the board does not reset and does not go into safe mode. The interpreter gives the CPU away each 50 ms, so a usual long script does not start the watchdog. Only C code that keeps the CPU (a loop that does not end) does.
+  Limit: this watchdog looks only at the idle tasks. If the agent task waits for something that never comes (for example for a driver whose registers a script changed), the idle tasks still run and the watchdog sees nothing. The board then shows `busy=1` and only `/reboot` helps. To catch this, the agent task itself must be in the watchdog (`esp_task_wdt_add`, not used now) and must feed it at each place where it waits correctly. Analyze this together with D1.
+  *Recommendation: turn it on.* When the model tests a driver with `reg`, the board will stop sometimes. With this setting it resets, and the reset record tells the model which script caused it. First make sure on the board that a long usual script does not cause a reset.
+- [ ] **D2. The bridge deletes its keys automatically** (`firmware/blebridge/main/main.c`, lines 279 to 321). A device that copies the address of the board can make the bridge delete its keys. It cannot take the link, because a new pairing needs the 6-digit code from the USB port of the board. But after this, somebody must use the USB port of the board to pair again.
+  *Recommendation: do not delete automatically.* Stop (`@hold`) and tell the user to send `--unpair`. A normal new pairing needs the USB port of the board anyway, for the code.
+- [ ] **D3. Loops in C library functions do not use the instruction budget** (`table.sort`, `table.concat`, string search, `collectgarbage`). The memory limit of a script (2 MB) limits the work of one call to some tens of milliseconds, and the time limit still operates between instructions.
+  *Recommendation: no change now. Low priority.*
+- [x] **D4. The application partition was approximately 87% full** (done on 2026-12-08, firmware 0.9: `ota_0` and `ota_1` with 3 MB each, `otadata`, 4 MB for the files, 5.9 MB without a partition; the application now uses 43% of its partition. The two boards have the new table since 2026-12-08; their files were copied to the computer and back with `tools/files.py`.)
+  The text below is the analysis from before the change.
+  **Before:** (1.33 MB of 1.5 MB, `firmware/agent/partitions.csv`). The flash has 16 MB and we use only 4 MB. A7 (more functions in C) and C1 (OTA) need more space.
+  *Recommendation: change the table one time:* `ota_0` and `ota_1` with 3 MB each, an `otadata` partition, and a partition for the files. The OTA code can come later: without OTA data, the boot loader starts `ota_0`. Make a copy of the files on the board before the change and write them back after it. (The smallest change is to make only the application partition 1984 KB and keep the file partition where it is. But then OTA needs a second change later.)
+  Corrections (2026-12-08) to the first version of this recommendation:
+  - "One time" is true only if the table has the `otadata` partition (8 KB) from the start. There is no space for it before 0x10000 unless NVS becomes smaller (this can lose the Bluetooth keys), so put it after `ota_1`.
+  - The first version gave approximately 9.9 MB to the files. This has no use now: the files on the board use 3 KB of 2 MB. The time for the first format, for `esp_spiffs_info` (each `/status` calls it) and for a write when the file system is almost full increases with the size of a SPIFFS partition. We did not measure this. Safer: keep the file partition small (2 MB to 4 MB) and leave the remaining flash without a partition. A later partition there (for example for camera pictures) does not move anything.
+  - Test together with D1: the first format of the file partition with the watchdog reset on.
+- [ ] **D5. `reg` can get to GDMA, EXTMEM and other blocks** (`firmware/agent/main/periph.c`). With GDMA, a script can copy RAM, for example the API key. But the camera interface needs GDMA, and the drivers of the model will need DMA (main goal).
+  *Recommendation: do not block them.* Keep the blocks that prevent accidents only (eFuse, SPI0, SPI1, USB serial). The README already tells the user to use an API key that can be revoked, and the spending cap limits the cost. A "locked" mode can come later if necessary.
+  *Proposal: divide this item.* Keep GDMA open, because drivers need it. Refuse writes to EXTMEM (cache and MMU, 0x600C4000): no driver needs it, and a wrong write there damages memory. This is the same kind of block as the ones for SPI0 and SPI1, and it costs the main goal nothing.
+- [x] **D6. Ctrl-C removed a background task** (`components/agent/src/ag_task.c`). If a background task ran when the user stopped a turn, the harness removed the task permanently.
+  Done on 2026-12-08 (firmware 0.9, not committed), as the recommendation and the proposal said:
+  - Ctrl-C and `/stop` stop one run of a task that repeats. The task stays. An error or a timeout removes a task, as before.
+  - New command `/halt` (`tools/chat.py --halt`): removes all background tasks, stops all PWM outputs, and makes each pin that `gpio.mode` made an output an input again. It operates during a turn too, and the model gets a `[harness]` line about it. It does not change I2C, the WS2812 pin, or pins that a script set with `reg`.
+  - Tested on the board (README, "Test results on the board") and in `tests/agent_test.c`.
+- [ ] **D7. Thinking blocks with an empty signature.** When a reply stops at `max_tokens` in the middle of thinking, the history can keep a thinking block without a signature. We do not know what Claude and DeepSeek send in this condition, and what they accept.
+  *Recommendation: test it first.* Use `host/build/agent` with a very small `max_tokens`, a few times for each provider (cost: some cents). Then decide to keep or to drop these blocks.
+- [ ] **D8. Use of the second board.** It is now the Bluetooth bridge. It is necessary for Bluetooth tests when the computer has no Bluetooth LE.
+  *Recommendation: keep it as the bridge for now.*
+
+## E. Open points from the two code reviews
+
+(New section.) Two external reviews of 2026-12-07 found these points, and they are not corrected. The numbers are those of the review files, which are not in the repository. The main goal makes the model write more scripts, so the points in the interpreter come first.
+
+- [ ] **E1. Interpreter:** H2 (overflow in a 32-bit multiplication), H3 (the remaining parts: the limits in `idx2val`, the argument checks in `sal_call` and `sal_pcall`).
+- [ ] **E2. Host program:** H17 (`host/main.c`: overflow when the input comes from a pipe; we can reproduce it).
+- [ ] **E3. Harness:** H8.1 (`ag_open`: checks for NULL and for line ends in the key), H9, H4, H18.
+- [ ] **E4. Firmware:** H15, second point (a NimBLE GAP function is called from an `esp_timer` callback; examine first).
+- [ ] **E5. Strict parsing of HTTP and SSE:** M7, M8, M11, M12. The other side is the API server, and TLS makes sure of its identity, so the risk is small.
+- [ ] **E6. Others:** M23, M27, M32.
+- [ ] **E7. Tests:** there is no test that makes memory allocation fail in the harness. Thus the corrections for C5 and H7 have no test.
+
+The second review proposed this sequence: H17, H3, H2, H9, H8.1.
+
+## Already in esp-lain (no work)
+
+- Do not run a tool call that was cut off at `max_tokens` (`mimiclaw`): `components/agent/src/ag_loop.c`, line 602.
+- Reserved pins (flash, PSRAM, USB) are not available to scripts (`esp32-agent`): `firmware/agent/main/board.c`, line 93.
+- An index file for the long-term memory (`esp32-agent` `/MEMORY.md`): `memory/index.md`.
+- A limit for the retry waits (`esp32-agent`): see B3.
+- Scripts that run on a timer without a call to the model (`esp32-agent`, `xiaoclaw`): `task.every`.
+
+## Not taken
+
+- A2 "Device record and probe at start" and A3 "Driver library convention" (removed by the owner on 2026-12-08). In the A0 test the model made these itself: drivers in `lib/`, a boot script that loads them, and the facts in `memory/index.md`. A new conversation found and used them in 3 requests. One fact from the analysis stays useful: `help()` shows only the descriptions that C code gives, so a script cannot add a description for a driver.
+- A web page, Telegram or an MCP server on the local network without authentication. All the compared projects that have one of these let other people on the network control the board, and some let them read the API key. This is in conflict with the design of esp-lain: credentials stay in RAM, and the board has no network service.
+
+## Compared projects (read on 2026-12-08)
+
+| Project | Commit |
+|---|---|
+| https://github.com/espressif/esp-claw | `5007277` |
+| https://github.com/memovai/mimiclaw | `10cda66` |
+| https://github.com/atiti/espclaw | `19daa78` |
+| https://github.com/huichen/esp32-agent | `b8d8e16` |
+| https://github.com/bennyzen/zenclaw | `0fbf183` |
+| https://github.com/beancookie/xiaoclaw | `55550bd` |
+| https://github.com/lubluniky/esp32-harness | `dfd7cc6` |
+
+The file and line references to other projects are for these commits.

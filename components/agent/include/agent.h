@@ -65,6 +65,11 @@ typedef struct ag_Config {
     /* Called before each script starts (source text, length, chunk name) and after it ends (code == NULL).
      * The platform can record this in memory that a reset keeps, to know later which script ran at a reset. May be NULL. */
     void (*script_mark)(void *ud, const char *code, size_t len, const char *chunkname);
+    /* Called in the middle of a turn, when the harness makes the next message for the model (after the scripts of one
+     * step ran). If the user said something in the meantime, the platform writes it to buf (at most cap bytes, no 0 at
+     * the end) and returns its length. The text then goes into that message, so the model reads it at its next step
+     * and not only after the turn. 0 = nothing. Not called when the user interrupted the turn. May be NULL. */
+    size_t (*more_text)(void *ud, char *buf, size_t cap);
 
     const char *api_key;        /* The caller guarantees it stays valid until ag_close */
     const char *model;          /* NULL = "claude-opus-5-5" */
@@ -130,6 +135,18 @@ void ag_adddoc(ag_Agent *A, const char *name, const char *signature, const char 
  * Returns the milliseconds until the next task is due (0 = now), or -1 if there are no tasks. */
 int ag_tasks_run(ag_Agent *A);
 int ag_tasks_count(ag_Agent *A);
+
+/* Removes all background tasks, for the platform (for example for a command of the user). Call it from the thread that
+ * calls the other functions; the poll callback is a permitted place. The tasks go at the next point where a task can
+ * start, and a task that runs at this moment is stopped first. A task that a script registers after this call stays.
+ * The model gets a [harness] line for each removed task in its next message. Returns the number of tasks. */
+int ag_tasks_stop_all(ag_Agent *A);
+
+/* A line from the platform for the model about something that happened outside its scripts (for example: the user
+ * stopped the outputs of the board). It goes the same way as the lines about stopped tasks: into the next message that
+ * the harness makes for the model, also in the middle of a turn, and into task.log(). The text is copied (at most 300
+ * bytes). Call it from the thread that calls the other functions; the poll callback is a permitted place. */
+void ag_tell(ag_Agent *A, const char *text);
 
 /* Runs a script in the script state, outside a conversation turn (for example a boot script).
  * `out` gets the same text that the model gets for a script: the printed output, the returned values or the error.

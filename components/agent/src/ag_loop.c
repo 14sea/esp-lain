@@ -57,7 +57,11 @@ static const char PROMPT_3[] =
     "API is open, and while nobody talks to you. This is how a driver or a monitor keeps working. There is one "
     "interpreter, so a task waits while another script runs (it does run while that script is in sleep()), and it "
     "can be late. What a task prints goes to task.log(). A task that raises an error or passes its time limit is "
-    "stopped, and a [harness] line in your next message tells you.\n\n"
+    "stopped, and a [harness] line in your next message tells you. The person can also remove your tasks; a "
+    "[harness] line tells you that too.\n\n"
+    "The person can speak while you work. Their words then come in your next message, after the results of your "
+    "scripts and after a [harness] line that says so. Read them before you continue: they can change what you must "
+    "do.\n\n"
     "The conversation is stored in the memory of the device and you manage it. Nothing is compacted automatically. "
     "Each message from the user side ends with a line that starts with [harness]; it gives the request number, the "
     "size of the context, the token counts, the estimated cost against the spending cap, and memory use. "
@@ -387,6 +391,18 @@ static void put_meter(ag_Agent *A, ag_Buf *c)
     put_text_block(c, 0, line, meter_line(A, line, sizeof line));
 }
 
+/* What the user said while the model worked goes into the message with the results of the scripts */
+static void put_more(ag_Agent *A, ag_Buf *c)
+{
+    static const char head[] = "[harness] The user sent this while you worked:";
+    char text[AG_MORE_MAX];
+    size_t n;
+    if (!A->cfg.more_text || (n = A->cfg.more_text(A->cfg.plat_ud, text, sizeof text)) == 0)
+        return;
+    put_text_block(c, 0, head, sizeof head - 1);
+    put_text_block(c, 0, text, n > sizeof text ? sizeof text : n);
+}
+
 /* Request with retry. 0 = success */
 static int request(ag_Agent *A, ag_Reply *r)
 {
@@ -621,6 +637,8 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
             ag_eventf(A, AG_EV_STATUS, "context compacted at the model's request");
         } else {
             ag_task_note_put(A, &c, 0);         /* a task that stopped while the tools ran */
+            if (!A->aborted)                    /* after an interrupt the turn ends here: these words are the next sentence */
+                put_more(A, &c);
             put_meter(A, &c);
             agb_putc(&c, ']');
             if (agc_append(A, 'u', MSG_TOOL_RESULT, &c) < 0) {

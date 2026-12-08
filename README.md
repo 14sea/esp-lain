@@ -10,8 +10,8 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.8. |
-| Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, TCP, files. |
+| Board firmware (`firmware/agent`) | Version 0.9. |
+| Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory and channels for DMA, facts about the chip, TCP, files. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
 | Memory of the model in flash, reset record | Complete. Tested on the board. |
 | Background tasks | Complete. Tested on the board. |
@@ -72,7 +72,7 @@ Software:
    ```sh
    cd firmware/agent
    idf.py build
-   python -m esptool --chip esp32s3 -p <port> write_flash 0x8000 build/partition_table/partition-table.bin 0x10000 build/esp_lain.bin
+   python -m esptool --chip esp32s3 -p <port> write_flash 0x8000 build/partition_table/partition-table.bin 0x610000 build/ota_data_initial.bin 0x10000 build/esp_lain.bin
    ```
 
 4. Start a conversation:
@@ -83,7 +83,21 @@ Software:
 
 The command in step 3 does not write a bootloader. If the board has no ESP-IDF bootloader, use `idf.py -p <port> flash`.
 
-The partition table has the application at `0x10000` (1.5 MB) and a 2 MB partition for files at `0x200000`. The first start formats the file partition.
+The default build is for the Freenove ESP32-S3-WROOM CAM board: the system prompt tells the model which devices are on that board. For a different board with an ESP32-S3, 8 MB of PSRAM and 16 MB of flash, make the build that tells the model that the devices on the board are not known (the option is in `idf.py menuconfig`, menu "esp-lain"):
+
+```sh
+idf.py -B build-s3unknown -D SDKCONFIG=build-s3unknown/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3unknown" build
+```
+
+The partition table is for a flash of 16 MB. It has two partitions of 3 MB for the application (`ota_0` at `0x10000` and `ota_1`), an `otadata` partition, and a 4 MB partition for files at `0x620000`. The firmware has no update function: the application is always in `ota_0`, and the second partition is there for a later version. The first start formats the file partition. This takes some seconds.
+
+Firmware 0.8 and earlier used a different table (one application partition of 1.5 MB, files at `0x200000`). The files of a board do not move to the new table. To keep them, copy them to the computer before you write the new table, and copy them back after it:
+
+```sh
+python tools/files.py pull saved-files       # with the old firmware on the board
+# write the new partition table and the new application (step 3)
+python tools/files.py push saved-files
+```
 
 ### tools/chat.py
 
@@ -91,10 +105,12 @@ The partition table has the application at `0x10000` (1.5 MB) and a 2 MB partiti
 
 ```sh
 python tools/chat.py                         # a conversation; Ctrl-C stops the current turn, Ctrl-D stops the program
+                                             # a message that you type while the model works goes to the model at its next step
 python tools/chat.py "your message"          # one message; Ctrl-C stops the turn on the board
 python tools/chat.py --reset "your message"  # starts a new conversation first
 python tools/chat.py --run 'return sys.info().uptime_s'   # runs a script without the model
 python tools/chat.py --status                # shows the status of the board
+python tools/chat.py --halt                  # removes all background tasks and stops the outputs that scripts started
 python tools/chat.py --wipe                  # deletes the memory files of the model
 ```
 
@@ -113,6 +129,8 @@ python tools/chat.py --wipe                  # deletes the memory files of the m
 
 A line that starts with `/` is a command. All other lines are messages for the model. A line can have a maximum of 4095 bytes. Each status line of the firmware starts with `[lain]`.
 
+You can send a message while the model works. The firmware keeps the message, and the model gets it at its next step, together with the results of its scripts. Thus the model can change its work before the turn ends. If the turn ends first, or if you stop the turn, the message starts the next turn immediately. A maximum of 4094 bytes can wait. If there is more, the firmware answers `busy`.
+
 | Command | Function |
 |---|---|
 | `/wifi <ssid> <password>` | Sets a network with a password. The values are hexadecimal. |
@@ -124,7 +142,8 @@ A line that starts with `/` is a command. All other lines are messages for the m
 | `/reset` | Clears the conversation. The memory files stay. |
 | `/wipe` | Deletes the memory files of the model and clears the conversation. Other files stay. |
 | `/forget` | Erases the credentials and the conversation from RAM. The memory files stay. |
-| `/stop` or Ctrl-C | Stops the current turn. If a background task runs at that time, the firmware removes that task. |
+| `/stop` or Ctrl-C | Stops the current turn. If a background task runs at that time, only this run of the task stops. The task stays and runs again at its subsequent time. |
+| `/halt` | Removes all background tasks, stops all PWM outputs, makes each pin that a script made an output with `gpio.mode` an input again, and stops the DMA channels that scripts have. You can send it at all times, also during a turn. It does not stop the turn. The model gets a `[harness]` line about it. I2C, the WS2812 pin, and the pins and peripherals that a script set with `reg` do not change. |
 | `/reboot` | Starts the board again. This erases the credentials. |
 | `/ble` | Shows the Bluetooth status. |
 | `/ble on`, `/ble off` | Start and stop Bluetooth. After a reset, Bluetooth is on. USB port only. |
@@ -152,6 +171,11 @@ The harness makes the system prompt when a conversation starts. The prompt then 
 
 The platform can give the model a note with `ag_note()`. The harness puts the note before the subsequent message of the user and sends it one time. The firmware uses a note to tell the model about a reset.
 
+The platform can also give the model text in the middle of a turn:
+
+- `more_text` in `ag_Config`: after the scripts of one step ran, the harness asks the platform if the user said something. The text goes into the message with the results of the scripts, after a `[harness]` line. The firmware uses this for the messages that the user sends while the model works.
+- `ag_tell()`: one line about something that happened outside the scripts of the model. It goes into the subsequent message for the model, with the lines about stopped tasks. The firmware uses this for `/halt`.
+
 ### Script functions of the harness
 
 | Function | Purpose |
@@ -174,6 +198,8 @@ A background task is a script function that the harness calls later, in the same
 - A task does not run while a different script runs, unless that script is in `sleep()`. Thus a task can be late. The harness does not run the missed periods later.
 - Each run has a time limit. The default is 1 second and the maximum is 10 seconds.
 - If a task causes an error or runs longer than its limit, the harness removes the task. The subsequent message to the model then contains a `[harness]` line with the reason.
+- A stop request from the user stops one run of a task that repeats. The task stays, because a driver is a task that always runs. A one-time task that is stopped is removed.
+- The platform can remove all tasks for the user (`ag_tasks_stop_all()`). The model then gets a `[harness]` line for each task. The firmware does this for `/halt`.
 - The output of `print` in a task goes to a log of 4096 bytes. `task.log()` gives the log.
 - `ctx.drop` and `ctx.compact` are not available in a task.
 - There can be 16 tasks. A new task with the name of a current task replaces that task.
@@ -224,6 +250,8 @@ The name of the model selects the API host, the path and the prices for the cost
 | `pwm` | `start`, `stop` (10 Hz to 40 MHz; also the clock for an external device) |
 | `ws2812` | `write` |
 | `reg` | `read`, `write` (the peripheral registers of the chip) |
+| `dma` | `alloc`, `free`, `read`, `write`, `read32`, `write32` (memory that DMA can use), `claim`, `release` (a GDMA channel), `info` |
+| `chip` | `info` (facts about the chip for a script that uses `reg`) |
 | `tcp` | `connect`, `send`, `recv`, `close` (no TLS) |
 | `fs` | `read`, `write`, `append`, `list`, `remove`, `rename`, `size`, `info` |
 | | `dofile` |
@@ -235,8 +263,10 @@ The name of the model selects the API host, the path and the prices for the cost
 - `reg.write` does not accept the eFuse registers, because a write to eFuse is permanent. It also does not accept the SPI0 and SPI1 registers. The registers of the USB serial port are not available. These blocks prevent accidents only: other registers (for example DMA) can get to the same hardware.
 - Approximately each 50 ms, the firmware stops a script for one tick (10 ms). Thus other tasks can run. This also occurs between `sys.delay_us` waits.
 - The firmware has no camera driver. The model can write one with `i2c`, `pwm` and `reg`.
+- The firmware has no driver for I2S, SPI, UART, pulse counters or the camera interface. A script can operate these peripherals with `reg`. Some of them move their data with DMA only. For these, `dma.alloc` gives memory with an address, for the descriptors and the data, and `dma.claim` gives a GDMA channel that the firmware does not use (TLS uses GDMA channels too). The `dma` functions read and write only the memory from `dma.alloc`. All the blocks together can have approximately 27 KB, because 36 KB of internal RAM stay free for the network.
+- `chip.info(name)` gives the numbers that a script needs to operate a peripheral with `reg`: the address of the registers, the clock bit and the reset bit, the signal numbers for the GPIO matrix, and the GDMA peripheral number. `chip.info("pins")` tells how to connect a signal to a pin. `chip.info("gdma")` gives the registers of a GDMA channel and the format of a descriptor. `chip.info()` gives the list of names (16 peripherals). The numbers come from the macros of the ESP-IDF headers. The bit fields of the registers of a peripheral are not included. Without these facts the model used incorrect numbers from its memory, and an incorrect number gives no error.
 
-WARNING: Be careful with `reg`. An incorrect address or value can cause a reset.
+WARNING: Be careful with `reg`. An incorrect address or value can cause a reset. A DMA transfer with an incorrect descriptor can write to all RAM.
 
 WARNING: Use an API key that you can revoke. With `reg`, a script can use a peripheral with DMA to copy RAM. Thus `reg` decreases the protection of the key against a script.
 
@@ -265,6 +295,7 @@ While a script runs, the firmware keeps the text of the script in RTC memory. A 
 - The first message of the subsequent conversation then starts with a `[harness]` note. The note gives the reset reason, the name of the script, and a maximum of the first 3072 bytes of the script.
 - The note also tells the model when the board is in safe mode.
 - A loss of power erases RTC memory. Thus there is no record after a loss of power.
+- If code keeps a CPU for 5 seconds, the task watchdog resets the board (`CONFIG_ESP_TASK_WDT_PANIC`). A usual script does not cause this, because the interpreter gives the CPU away each 50 ms. The watchdog does not see a task that waits for something that never comes.
 
 ### Background tasks on the board
 
@@ -453,7 +484,7 @@ idf.py build
 python -m esptool --chip esp32s3 -p <port> write_flash 0x10000 build/saltest.bin
 ```
 
-This command writes only the application partition. The project uses the single-application partition table (`0x10000`, 1.5 MB).
+This command writes only the application at `0x10000`. The partition table of the board stays.
 
 Results on the board (240 MHz, interpreter memory in PSRAM, `-Os`):
 
@@ -500,7 +531,7 @@ Background tasks (firmware 0.4):
 |---|---|
 | A 100 ms task while the board is idle, 3.5 seconds | Satisfactory. Each interval was 100 ms. |
 | A task with an error, and a task that runs longer than its limit | Satisfactory. The firmware removed the two tasks. The other tasks continued. |
-| `/stop` while a task is in an 8 second `sleep` | Satisfactory. The firmware removed that task only. |
+| `/stop` while a task is in an 8 second `sleep` | Satisfactory. The firmware removed that task only. (Firmware 0.9 changed this: the task stays.) |
 | A boot script starts a task | Satisfactory |
 | A task resets the chip | Satisfactory. The subsequent start was in safe mode. The start after that was usual. |
 | The model makes a task that records the Wi-Fi signal each second | Satisfactory. The task continued between the requests. |
@@ -524,6 +555,27 @@ Bluetooth (firmware 0.5, bridge 0.1). The two boards were 10 cm apart. The conne
 | 36 file writes and 36 file removals in 8 seconds during a connection | Satisfactory. The link stayed. |
 | The link breaks during the output of a script, and during a turn | Satisfactory. The board continued. The bridge connected again. |
 | A 200 ms background task during a conversation through Bluetooth | Intervals of 190 ms and more. One interval was 1.5 seconds while the board opened a connection to the API. |
+
+Control by the user while the board works (firmware 0.9, 2026-12-08, on a second board type with the build `sdkconfig.s3unknown`):
+
+| Item | Result |
+|---|---|
+| `/halt` while the board is idle, with one task, one PWM output and one output pin | Satisfactory. The task was removed, the PWM output stopped, and the pin was an input again. `task.log()` showed the lines for the model. |
+| `/halt` while a script of the user is in `sleep(4000)` | Satisfactory. The tasks stopped 0.3 seconds after the command. The script continued and ended at the correct time. |
+| `/halt` while a task is in a loop of 8 seconds | Satisfactory. The task stopped 0.4 seconds after the command. |
+| Ctrl-C four times while a task that uses the CPU for 150 ms of each 200 ms runs on an idle board | Satisfactory. Three runs stopped, and the task stayed. (One Ctrl-C came between two runs and had no effect.) |
+| A message during a script of the model that sleeps for 12 seconds | Satisfactory. The model got the message with the result of the script and did what it said in the same turn. |
+| A message while the model writes its last answer | Satisfactory. The message started the next turn 0.1 seconds after the answer ended. |
+| A message, then Ctrl-C, during a script of the model that sleeps for 60 seconds | Satisfactory. The script stopped in 0.2 seconds, and the message started the next turn. |
+| New partition table: first start, with the watchdog reset on | Satisfactory. The format of the 4 MB file partition (erased before) was complete in less than 5 seconds. `/status` took 0.2 seconds. |
+| `tools/files.py`: 6 files to the computer, new partition table, 6 files back | Satisfactory. The files were the same, and the boot script loaded the drivers after a reset. |
+| The same change on the Freenove board (firmware 0.8 to 0.9, 3 files) | Satisfactory. The files were the same, the boot script loaded the camera driver, and the Bluetooth bridge connected again with the old keys. |
+| A script that uses the CPU for 9 seconds, with the watchdog reset on (5 seconds) | Satisfactory. No reset. |
+| `dma` functions: blocks, range checks, memory limit, channels | Satisfactory. |
+| A memory-to-memory GDMA transfer of 64 bytes that a script sets up with `dma` and `reg` | Satisfactory. The data was the same. |
+| The model makes drivers for an I2S amplifier and an I2S microphone with `reg` and `dma` (35 requests, 1.28 dollars) | Satisfactory, with help. A person gave the clock bit of I2S0 and the GPIO matrix signal numbers, because the model had incorrect values. Then a person heard the tones, and the microphone recorded claps. No reset of the board. |
+| The same two drivers after a reset, without the model | Satisfactory. The boot script loaded them. A tone at a low level increased the microphone level by 10 dB. |
+| `chip.info`: a script uses only its numbers to turn on UART1, connects the transmit signal and the receive signal to one free pin, and sends 3 bytes | Satisfactory. The UART received the 3 bytes. Before the clock bit was set, the registers of UART1 read 0. |
 
 Comparison of two models (firmware 0.6, 2026-12-07, one run for each model, Bluetooth off). Claude is the primary model of this project. DeepSeek is the reference for the comparison. Each model did the same five tasks, each in a new conversation: free RAM and uptime, camera identity with the stored driver, CRC-32 of a text, a background task for 3 seconds, and a file with 200 prime numbers.
 
@@ -572,6 +624,7 @@ We did not test these items:
 | `host/` | The `sal` and `agent` command-line programs and the `Makefile` for the host computer. |
 | `tests/` | The script tests (`*.lua`), the C interface test, the harness test, and `run.sh`. |
 | `tools/chat.py` | The program on the host computer that sends the credentials, shows the conversation and runs scripts. |
+| `tools/files.py` | Copies the files in the flash of the board to a directory on the host computer, and back. |
 | `tools/relay.py` | The relay between a serial port and a TCP port, for a board on a different computer. |
 | `tools/flash_remote.sh` | Writes the firmware to a board on a different computer through SSH. |
 | `wifi.example.txt` | An example of the Wi-Fi file. |

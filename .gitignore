@@ -10,6 +10,7 @@ wifi.txt
 # Build output
 host/build/
 firmware/*/build/
+firmware/*/build-*/
 
 # ESP-IDF: sdkconfig is made from sdkconfig.defaults
 firmware/*/sdkconfig

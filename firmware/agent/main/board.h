@@ -11,6 +11,10 @@ void board_setup_script(ag_Agent *A, sal_State *S, void *ud);
 int board_check_pin(sal_State *S, int arg);             /* raises a script error if the script may not use this pin */
 int board_fail(sal_State *S, const char *fmt, ...);     /* pushes nil and a message; returns 2 */
 void *board_tmp(size_t n);      /* work buffer in PSRAM; the next call frees it, so an error exit cannot leak it */
+/* For /halt: stops all PWM outputs, makes an input again each pin that a script made an output with gpio.mode, and
+ * stops the DMA channels that scripts have. Call it in the agent task only. I2C, the WS2812 pin and pins and
+ * peripherals that a script set through `reg` do not change. */
+void board_outputs_off(int *pwm, int *pins, int *dma);
 
 /* store.c: files in flash, boot scripts, safe mode, script record, memory of the model */
 void store_init(void);          /* mounts the file system; can take some seconds the first time */
@@ -27,6 +31,12 @@ int store_wipe_memory(void);    /* deletes the files "memory/..."; returns how m
 
 /* periph.c: I2C, registers, ADC, PWM, WS2812 */
 void periph_setup_script(ag_Agent *A, sal_State *S);
+int periph_pwm_stop_all(void);  /* returns the number of outputs that ran */
+
+/* dma.c: memory and GDMA channels for DMA transfers that scripts set up with reg */
+void dma_setup_script(ag_Agent *A, sal_State *S);
+void chip_setup_script(ag_Agent *A, sal_State *S);     /* chip.c: facts about the chip for scripts */
+int dma_stop_all(void);         /* stops and resets the channels that scripts have; returns their number */
 
 /* sock.c: TCP client connections */
 void sock_setup_script(ag_Agent *A, sal_State *S);
