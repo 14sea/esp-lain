@@ -10,7 +10,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.9. |
+| Board firmware (`firmware/agent`) | Version 0.9. Tested on two board types. |
 | Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory and channels for DMA, facts about the chip, TCP, files. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
 | Memory of the model in flash, reset record | Complete. Tested on the board. |
@@ -38,7 +38,7 @@ The conversation is in RAM only. A reset erases it.
 ## Security
 
 - The firmware contains no credentials, and it does not write credentials to flash. The Wi-Fi credentials and the API key are in RAM only. Send them again after each reset.
-- No script function gives the API key. But `reg` gives direct access to the hardware, and a script that uses it with bad intent can read the RAM. The sandbox is a protection against accidents. It is not a protection against a hostile script.
+- No script function gives the API key. But `reg` and `dma` give direct access to the hardware, and a script that uses them with bad intent can read the RAM. The sandbox is a protection against accidents. It is not a protection against a hostile script.
 - The key of one provider does not go to a different provider. The firmware erases the key when the new model has a different provider. The firmware and `tools/chat.py` do not accept a Claude key for a DeepSeek model, or the opposite.
 - The harness stops when the estimated cost gets to the spending cap. The default cap is 2 dollars.
 - A device that is paired through Bluetooth can do all that the USB port can do. Pair only your own devices.
@@ -51,7 +51,7 @@ WARNING: Do not connect hardware that an incorrect output signal can damage. The
 
 Hardware:
 
-- A Freenove ESP32-S3-WROOM CAM board (ESP32-S3, 16 MB flash, 8 MB PSRAM).
+- A Freenove ESP32-S3-WROOM CAM board (ESP32-S3, 16 MB flash, 8 MB PSRAM). A different board with an ESP32-S3, 16 MB flash and 8 MB octal PSRAM is also possible: refer to "Start".
 - A USB cable to the native USB port of the board.
 - A 2.4 GHz Wi-Fi network (WPA2 with a password, or WPA2-Enterprise).
 - Optional: a second ESP32-S3 board for the Bluetooth bridge.
@@ -95,9 +95,11 @@ Firmware 0.8 and earlier used a different table (one application partition of 1.
 
 ```sh
 python tools/files.py pull saved-files       # with the old firmware on the board
-# write the new partition table and the new application (step 3)
+idf.py -p <port> flash                       # in firmware/agent: the boot loader, the new table and the application
 python tools/files.py push saved-files
 ```
+
+`tools/files.py` has the same `--port` option as `tools/chat.py`. The board must be idle. It uses `/run` scripts, thus the model and the credentials are not necessary. We tested the change of the table with a new boot loader only, not with the boot loader of firmware 0.8.
 
 ### tools/chat.py
 
@@ -121,7 +123,7 @@ python tools/chat.py --wipe                  # deletes the memory files of the m
 | `--wifi auto\|home\|eap` | Selects the network when the Wi-Fi file contains two networks. The default (`auto`) uses the network that is in range. |
 | `--model`, `--effort`, `--cap` | Change the model, the effort and the spending cap in dollars. The name of the model selects the provider, for example `--model deepseek-flash`. |
 | `--run <script>` | Runs a script directly. It is free, because it does not use the API. Add `--net` if the script uses the network. |
-| `--reset`, `--wipe`, `--reboot` | Send the commands with the same names. Refer to "Commands of the firmware". |
+| `--reset`, `--wipe`, `--reboot`, `--halt` | Send the commands with the same names. Refer to "Commands of the firmware". |
 | `--timeout <seconds>` | The time without output after which the program stops a turn. The default is 180. |
 | `--ble`, `--passkey <code>`, `--unpair` | Use the Bluetooth bridge. Refer to "The bridge". |
 
@@ -235,7 +237,7 @@ The name of the model selects the API host, the path and the prices for the cost
 
 ## The board firmware
 
-`firmware/agent` is an ESP-IDF v5.3.2 project for the Freenove ESP32-S3-WROOM CAM board. The firmware connects to the API through Wi-Fi and TLS (`esp_tls` with the certificate bundle of ESP-IDF).
+`firmware/agent` is an ESP-IDF v5.3.2 project for the Freenove ESP32-S3-WROOM CAM board. The code is the same for a different ESP32-S3 board: only the description of the board in the system prompt changes (refer to "Start"). The firmware connects to the API through Wi-Fi and TLS (`esp_tls` with the certificate bundle of ESP-IDF).
 
 ### Board functions for scripts
 
@@ -259,11 +261,11 @@ The name of the model selects the API host, the path and the prices for the cost
 - An input or output function that fails gives `nil` and a message. An incorrect argument causes an error.
 - A function that waits obeys the time limit of the script.
 - `fs.list([prefix])` gives a sorted list of file names. `fs.size(name)` gives the size of one file.
-- GPIO 19 and 20 (USB) and GPIO 22 to 37 (flash and PSRAM) are not available.
+- GPIO 19 and 20 (USB) and GPIO 22 to 37 are not available. The chip has no GPIO 22 to 25, and GPIO 26 to 37 connect the flash and the PSRAM.
 - `reg.write` does not accept the eFuse registers, because a write to eFuse is permanent. It also does not accept the SPI0 and SPI1 registers. The registers of the USB serial port are not available. These blocks prevent accidents only: other registers (for example DMA) can get to the same hardware.
 - Approximately each 50 ms, the firmware stops a script for one tick (10 ms). Thus other tasks can run. This also occurs between `sys.delay_us` waits.
 - The firmware has no camera driver. The model can write one with `i2c`, `pwm` and `reg`.
-- The firmware has no driver for I2S, SPI, UART, pulse counters or the camera interface. A script can operate these peripherals with `reg`. Some of them move their data with DMA only. For these, `dma.alloc` gives memory with an address, for the descriptors and the data, and `dma.claim` gives a GDMA channel that the firmware does not use (TLS uses GDMA channels too). The `dma` functions read and write only the memory from `dma.alloc`. All the blocks together can have approximately 27 KB, because 36 KB of internal RAM stay free for the network.
+- The firmware has no driver for I2S, SPI, UART, pulse counters or the camera interface. A script can operate these peripherals with `reg`. Some of them move their data with DMA only. For these, `dma.alloc` gives memory with an address, for the descriptors and the data, and `dma.claim` gives a GDMA channel that the firmware does not use (TLS uses GDMA channels too). The `dma` functions read and write only the memory from `dma.alloc`. All the blocks together can have approximately 25 KB, because 36 KB of internal RAM stay free for the network. A block stays until a script frees it or the board resets.
 - `chip.info(name)` gives the numbers that a script needs to operate a peripheral with `reg`: the address of the registers, the clock bit and the reset bit, the signal numbers for the GPIO matrix, and the GDMA peripheral number. `chip.info("pins")` tells how to connect a signal to a pin. `chip.info("gdma")` gives the registers of a GDMA channel and the format of a descriptor. `chip.info()` gives the list of names (16 peripherals). The numbers come from the macros of the ESP-IDF headers. The bit fields of the registers of a peripheral are not included. Without these facts the model used incorrect numbers from its memory, and an incorrect number gives no error.
 
 WARNING: Be careful with `reg`. An incorrect address or value can cause a reset. A DMA transfer with an incorrect descriptor can write to all RAM.
@@ -295,7 +297,7 @@ While a script runs, the firmware keeps the text of the script in RTC memory. A 
 - The first message of the subsequent conversation then starts with a `[harness]` note. The note gives the reset reason, the name of the script, and a maximum of the first 3072 bytes of the script.
 - The note also tells the model when the board is in safe mode.
 - A loss of power erases RTC memory. Thus there is no record after a loss of power.
-- If code keeps a CPU for 5 seconds, the task watchdog resets the board (`CONFIG_ESP_TASK_WDT_PANIC`). A usual script does not cause this, because the interpreter gives the CPU away each 50 ms. The watchdog does not see a task that waits for something that never comes.
+- If code keeps a CPU for 5 seconds, the task watchdog resets the board (`CONFIG_ESP_TASK_WDT_PANIC`). A usual script does not cause this, because the interpreter gives the CPU away each 50 ms. The watchdog does not see a task that waits for something that never comes: then the board stays busy, and only `/reboot` helps.
 
 ### Background tasks on the board
 
@@ -319,7 +321,7 @@ In safe mode, the boot scripts do not run. The files stay available, thus you or
 
 The firmware is a Bluetooth LE peripheral with one service. The service operates as a serial cable: the other device writes bytes to the board and receives bytes from the board. The service uses the UUIDs of the Nordic UART Service (`6E400001-B5A3-F393-E0A9-E50E24DCCA9E`). Thus a serial terminal application of a telephone can use it. We did not test this.
 
-The firmware processes the lines from Bluetooth in the same way as the lines from the USB port. The output goes to the USB port and to Bluetooth. The name of the board is `lain-<last 4 digits of its address>`, for example `lain-7ee0`.
+The firmware processes the lines from Bluetooth in the same way as the lines from the USB port. The output goes to the USB port and to Bluetooth. The name of the board is `lain-<last 4 digits of its address>`, for example `lain-3f9c`.
 
 ### Bluetooth security
 
@@ -498,7 +500,7 @@ Results on the board (240 MHz, interpreter memory in PSRAM, `-Os`):
 
 ## Test results on the board
 
-We did all the tests on 2026-12-07 with the real API. A short turn with one script cost approximately 0.02 dollars.
+We did the tests on 2026-12-07 with the real API, and the tests of firmware 0.9 on 2026-12-08. A short turn with one script cost approximately 0.02 dollars.
 
 Hardware functions and files (firmware 0.2):
 
@@ -556,7 +558,18 @@ Bluetooth (firmware 0.5, bridge 0.1). The two boards were 10 cm apart. The conne
 | The link breaks during the output of a script, and during a turn | Satisfactory. The board continued. The bridge connected again. |
 | A 200 ms background task during a conversation through Bluetooth | Intervals of 190 ms and more. One interval was 1.5 seconds while the board opened a connection to the API. |
 
-Control by the user while the board works (firmware 0.9, 2026-12-08, on a second board type with the build `sdkconfig.s3unknown`):
+The tests of 2026-12-08 used a second board type: a kit with an ESP32-S3, an SSD1306 display on I2C, an I2S microphone, an I2S amplifier with a speaker, three buttons and a WS2812 LED. It had the build `sdkconfig.s3unknown`, where the system prompt gives no facts about these devices.
+
+The model finds the devices of a board that it does not know (firmware 0.8):
+
+| Item | Result |
+|---|---|
+| Find the devices with no facts from a person (25 requests, 0.96 dollars, with the subsequent two rows) | Satisfactory for the display only. The model tried each pair of pins as an I2C bus and found the display. It did not find the microphone, the amplifier and the buttons: these devices do not drive a pin while nothing operates them. |
+| The same, after a person gave the pins of these devices | Satisfactory. The model confirmed each device with a test of its own, wrote drivers for the display, the LED and the buttons, and stored them with a boot script. It could make only loud tones on the speaker, and it could not record: I2S needs DMA, which firmware 0.8 did not have for scripts. |
+| What only a person can tell | A person had to look at the display (the first setup had the incorrect number of rows) and at the LED, and to listen to the speaker. The model asked one question at a time. |
+| A new conversation after a reset, with a task for the display, the buttons and the LED and no word about drivers | Satisfactory. The model used its stored drivers and its memory index and did not search again. 3 requests, 0.04 dollars. A person confirmed the display text and the three LED colours. |
+
+Control by the user while the board works (firmware 0.9):
 
 | Item | Result |
 |---|---|
@@ -567,6 +580,11 @@ Control by the user while the board works (firmware 0.9, 2026-12-08, on a second
 | A message during a script of the model that sleeps for 12 seconds | Satisfactory. The model got the message with the result of the script and did what it said in the same turn. |
 | A message while the model writes its last answer | Satisfactory. The message started the next turn 0.1 seconds after the answer ended. |
 | A message, then Ctrl-C, during a script of the model that sleeps for 60 seconds | Satisfactory. The script stopped in 0.2 seconds, and the message started the next turn. |
+
+Partition table, watchdog, DMA and facts about the chip (firmware 0.9):
+
+| Item | Result |
+|---|---|
 | New partition table: first start, with the watchdog reset on | Satisfactory. The format of the 4 MB file partition (erased before) was complete in less than 5 seconds. `/status` took 0.2 seconds. |
 | `tools/files.py`: 6 files to the computer, new partition table, 6 files back | Satisfactory. The files were the same, and the boot script loaded the drivers after a reset. |
 | The same change on the Freenove board (firmware 0.8 to 0.9, 3 files) | Satisfactory. The files were the same, the boot script loaded the camera driver, and the Bluetooth bridge connected again with the old keys. |
@@ -576,6 +594,7 @@ Control by the user while the board works (firmware 0.9, 2026-12-08, on a second
 | The model makes drivers for an I2S amplifier and an I2S microphone with `reg` and `dma` (35 requests, 1.28 dollars) | Satisfactory, with help. A person gave the clock bit of I2S0 and the GPIO matrix signal numbers, because the model had incorrect values. Then a person heard the tones, and the microphone recorded claps. No reset of the board. |
 | The same two drivers after a reset, without the model | Satisfactory. The boot script loaded them. A tone at a low level increased the microphone level by 10 dB. |
 | `chip.info`: a script uses only its numbers to turn on UART1, connects the transmit signal and the receive signal to one free pin, and sends 3 bytes | Satisfactory. The UART received the 3 bytes. Before the clock bit was set, the registers of UART1 read 0. |
+| WS2812 LED (the test of firmware 0.2 did not examine the LED) | Satisfactory. A person saw the colour that the script set. |
 
 Comparison of two models (firmware 0.6, 2026-12-07, one run for each model, Bluetooth off). Claude is the primary model of this project. DeepSeek is the reference for the comparison. Each model did the same five tasks, each in a new conversation: free RAM and uptime, camera identity with the stored driver, CRC-32 of a text, a background task for 3 seconds, and a file with 200 prime numbers.
 
@@ -597,6 +616,10 @@ The DeepSeek cost is the estimate with the peak prices. The tasks are short and 
 - The conversation is in RAM only. Only the files in flash stay after a reset.
 - A background task starts on a time only. There is no start on a GPIO event.
 - The firmware has no camera driver and no microSD driver.
+- A script cannot use interrupts. It reads the status bits of a peripheral again and again.
+- The memory for DMA is internal RAM only, approximately 25 KB in total. Thus one recording of sound (16 kHz, 16 bits, one channel) can have approximately 0.8 seconds.
+- A message that you send during a turn does not stop a script that runs. The model gets it when the script ends.
+- The task watchdog does not reset a board whose agent task waits for something that never comes.
 - The `tcp` functions for scripts have no TLS.
 - There can be one Bluetooth connection.
 - Input through Bluetooth is slow: a line of 3600 bytes takes approximately 3 seconds.
@@ -611,6 +634,9 @@ We did not test these items:
 - A telephone as the Bluetooth device.
 - The behavior with a very slow radio link.
 - The stop of the bridge after three failures with stored keys.
+- A reset by the task watchdog.
+- The model with `chip.info`: we tested the function with a script of our own, not in a conversation.
+- The partition table of firmware 0.9 with the boot loader of firmware 0.8.
 
 ## Directories
 
@@ -628,6 +654,7 @@ We did not test these items:
 | `tools/relay.py` | The relay between a serial port and a TCP port, for a board on a different computer. |
 | `tools/flash_remote.sh` | Writes the firmware to a board on a different computer through SSH. |
 | `wifi.example.txt` | An example of the Wi-Fi file. |
+| `TODO.md` | The work list: ideas, decisions, the results of the tests of 2026-12-08 in full, and the open points from two code reviews. |
 | `secret/` | Credentials. Git ignores this directory. |
 
 ## License
