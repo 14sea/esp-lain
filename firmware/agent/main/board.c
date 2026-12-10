@@ -130,7 +130,7 @@ static int f_sys_info(sal_State *S, int nargs)
     sal_setfield(S, -2, "min_free_internal");
     sal_pushinteger(S, esp_timer_get_time() / 1000000);
     sal_setfield(S, -2, "uptime_s");
-    sal_pushinteger(S, (int64_t)esp_reset_reason());
+    sal_pushinteger(S, (int64_t)store_reset_reason());
     sal_setfield(S, -2, "reset_reason");
     sal_pushstring(S, esp_get_idf_version());
     sal_setfield(S, -2, "idf");

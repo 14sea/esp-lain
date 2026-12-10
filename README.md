@@ -10,7 +10,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.14. Tested on two board types. |
+| Board firmware (`firmware/agent`) | Version 0.15. Tested on two board types. |
 | Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory (internal RAM and PSRAM) and channels for DMA, facts about the chip, TCP, files. |
 | Pictures for the model (`see`) | Complete. Tested on the board with frames of the camera. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
@@ -149,7 +149,7 @@ You can send a message while the model works. The firmware keeps the message, an
 | `/forget` | Erases the credentials and the conversation from RAM. The memory files stay. |
 | `/stop` or Ctrl-C | Stops the current turn. If a background task runs at that time, only this run of the task stops. The task stays and runs again at its subsequent time. |
 | `/halt` | Removes all background tasks, stops all PWM outputs, makes each pin that a script made an output with `gpio.mode` an input again, and stops the DMA channels that scripts have. You can send it at all times, also during a turn. It does not stop the turn. The model gets a `[harness]` line about it. I2C, the WS2812 pin, and the pins and peripherals that a script set with `reg` do not change. |
-| `/reboot` | Starts the board again. This erases the credentials. It is a restart of the CPU: the settings of the pins and the peripherals that a script started stay (refer to "Limits"). |
+| `/reboot` | Starts the board again. This erases the credentials. Since firmware 0.15, it resets the digital core of the chip: the pins and all peripherals have their start condition after it, as after a reset through the USB port. The record about the script that ran stays. |
 | `/ble` | Shows the Bluetooth status. |
 | `/ble on`, `/ble off` | Start and stop the Bluetooth console. After a reset, it is on. The peer link has its own switch. USB port only. |
 | `/ble forget` | Deletes all pairings and closes the connection. USB port only. |
@@ -402,6 +402,7 @@ The Bluetooth stack uses internal RAM, which is small on this board. The configu
 | Firmware 0.12, console connection and peer link up, idle | 58.7 KB |
 | Firmware 0.13, idle | 58.7 KB |
 | Firmware 0.14, idle | 58.7 KB |
+| Firmware 0.15, idle | 58.7 KB |
 
 ### The bridge
 
@@ -740,6 +741,31 @@ Peer link (firmware 0.12, 2026-12-10). The two boards were on the same USB hub. 
 
 Not tested for the peer link: a console device that writes to the peer service, a full key store, `/ble off` while the peer link is on, the distance and the speed, the effect on Wi-Fi while the caller looks for the listener.
 
+`/reboot` with a reset of the digital core (firmware 0.15, 2026-12-10):
+
+| Item | Result |
+|---|---|
+| A PWM output on a pin that is not connected and a second pin as an output, then `/reboot` | Satisfactory. After the restart, the PWM signal was gone, and the two pins had their start condition. With firmware 0.14, the output continued. |
+| The second board: the microphone driver leaves two pins as outputs, then `/reboot` | Satisfactory. The two pins were inputs again, and the boot script had made the three amplifier pins outputs with level 0. |
+| The USB port during `/reboot` | Satisfactory. The serial device on the computer stayed the same one (it was not made again), and `tools/relay.py` continued without a new start. |
+| Reset record: `/reboot` while a `/run` script is in `sleep`, then one question to the model | Satisfactory. The model gave the reason (software restart) and the text of the script. |
+| `/reboot` through the Bluetooth bridge, two times | Satisfactory. The bridge connected again with the stored keys. `tools/chat.py` printed no status at first, because the bridge reports the old link as connected for some seconds; `tools/chat.py` now tries again until the board answers. |
+| The reset reason that a script reads after `/reboot` | 3 (software), as before. |
+
+A crash that a script causes (firmware 0.15, 2026-12-10). The script stopped the system timer with `reg.write`; then the interrupt watchdog of ESP-IDF found that the tick interrupt did not come, and the panic code restarted the CPU:
+
+| Item | Result |
+|---|---|
+| Firmware without the second reset: a PWM output and an output pin, then the crash | The fault is there: after the restart, the PWM signal continued, and the pin was still an output. |
+| Firmware 0.15, the same test | Satisfactory. The serial output showed the reset of the CPU (`rst:0xc`) and, 0.8 seconds later, the reset of the digital core (`rst:0x3`). After that, the PWM signal was gone, and the pin was an input. The board was ready 2.4 seconds after the crash (1.6 seconds without the second reset). |
+| The reset reason after the two resets | Satisfactory. `sys.info().reset_reason` gave 5 (interrupt watchdog), not 3. |
+| Three crashes in sequence | Satisfactory. Safe mode was off after the first and the second crash and on after the third one: the second reset does not count as a crash. `/reboot` ended safe mode. |
+| One question to the model after the third crash | Satisfactory. The model gave the reason (interrupt watchdog), the text of the script, and the safe mode. |
+| The second board: two output pins, then the crash | Satisfactory. The two pins were inputs again, the boot script had made the amplifier pins outputs with level 0, and the drivers were there. |
+| A reset through the USB port | Satisfactory. The serial output showed one reset only (`rst:0x15`). A script read the reset reason 11 (USB). |
+
+Not tested for these changes: `/reboot` while Wi-Fi is connected and a request to the API is open; a crash while Wi-Fi or Bluetooth is connected; a task watchdog timeout; a brownout.
+
 A script that does not end normally (firmware 0.14, 2026-12-10, the Freenove board with the camera driver that the model made):
 
 | Item | Result |
@@ -823,7 +849,7 @@ The DeepSeek cost is the estimate with the peak prices. The tasks are short and 
 - Input through Bluetooth is slow: a line of 3600 bytes takes approximately 3 seconds.
 - If the radio link is very slow, the firmware drops output after 2 seconds and reports the number of lost bytes.
 - If no program reads the USB port, the firmware drops the USB output and does not wait. When a program reads the port again, the first lines can be lost. `tools/chat.py` sends its first command again for this reason.
-- `/reboot` restarts the CPU and does not reset the peripherals of the chip. In a test, a pin stayed an output, and a PWM output continued, after `/reboot`. `/halt` before `/reboot` stops the PWM outputs, the output pins and the DMA channels. Only a hardware reset (the reset button, a reset through the USB port, or the power) clears all registers. Thus, to examine what a boot script does to the pins, use a hardware reset.
+- Until firmware 0.14, `/reboot` and the restart after a crash of the firmware reset only the CPU: a pin stayed an output, and a PWM output continued. Firmware 0.15 corrects the two. After a crash or a watchdog timeout, ESP-IDF resets only the CPU, and no code of this project can run before that. Thus the firmware examines the reset type at each start and, after a reset of the CPU only, resets the digital core one time. The result: what a script started continues for approximately 0.8 seconds after a crash, and the start after a crash is 0.8 seconds longer. The reset reason that the model and the scripts get is that of the first reset.
 - After a script stops at the memory limit, the global variables stay. If they use almost all the memory, the next scripts also stop. Send `/reboot` in that condition.
 - `/stop` does not stop the start of a connection to the API server. This start usually takes 1 to 2 seconds, and 20 seconds at most. After the start, `/stop` ends a read or a write that waits for the network within 1 second (since firmware 0.10; before, a read that stalled continued for a maximum of 180 seconds).
 - On the test board, a camera clock (XCLK) of 20 MHz into the OV2640 camera disturbs Wi-Fi: 10% to 50% of the packets were lost, and a request took 30 seconds or more. With 10 MHz, no packets were lost. The same signal on a pin that is not connected had no effect. Stop the clock when a script does not use the camera.

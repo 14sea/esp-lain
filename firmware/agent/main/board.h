@@ -18,6 +18,11 @@ void *board_tmp(size_t n);      /* work buffer in PSRAM; the next call frees it,
 void board_outputs_off(int *pwm, int *pins, int *dma);
 
 /* store.c: files in flash, boot scripts, safe mode, script record, memory of the model */
+/* Call this first in app_main. If the last reset was a reset of the CPU only (a crash, a watchdog, code that restarted
+ * the CPU), it resets the digital core of the chip one time and does not return: the start after that has all
+ * peripherals in their start condition. */
+void store_clean_start(void);
+int store_reset_reason(void);   /* as esp_reset_reason(), but the reason of the first of the two resets */
 void store_init(void);          /* mounts the file system; can take some seconds the first time */
 bool store_mounted(void);
 bool store_safe_mode(void);

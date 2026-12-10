@@ -25,9 +25,11 @@
 #include <unistd.h>
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
+#include "esp_rom_sys.h"
 #include "esp_spiffs.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "soc/reset_reasons.h"
 #include "board.h"
 
 #define MOUNT "/fs"
@@ -60,6 +62,38 @@ static RTC_NOINIT_ATTR struct {
     char name[RUN_NAME];
     char text[RUN_TEXT];
 } s_run;
+
+/* A reset of the CPU only keeps the registers of the peripherals: a PWM output or an I2S transfer that a script
+ * started continues after a crash. The restart after a crash or a watchdog timeout is such a reset (the panic code
+ * of ESP-IDF does it), and no code of ours runs before it. So the next start looks at the reset type and, after a
+ * reset of the CPU only, resets the digital core. The reason of the first reset is kept here for the second start. */
+#define FIRST_MAGIC 0x66683033u
+static RTC_NOINIT_ATTR struct {
+    uint32_t magic, reason;
+} s_first;
+static esp_reset_reason_t s_reason;
+
+void store_clean_start(void)
+{
+    soc_reset_reason_t rom = esp_rom_get_reset_reason(0);
+    s_reason = esp_reset_reason();
+    if (s_first.magic == FIRST_MAGIC) {     /* a start that our own reset caused, or the record of one that did not come */
+        s_first.magic = 0;      /* never two of our resets one after the other */
+        if (rom == RESET_REASON_CORE_SW)
+            s_reason = (esp_reset_reason_t)s_first.reason;
+        return;
+    }
+    if (rom == RESET_REASON_CPU0_SW || rom == RESET_REASON_CPU0_MWDT0 || rom == RESET_REASON_CPU0_MWDT1 || rom == RESET_REASON_CPU0_RTC_WDT) {
+        s_first.reason = (uint32_t)s_reason;
+        s_first.magic = FIRST_MAGIC;
+        esp_rom_software_reset_system();
+    }
+}
+
+int store_reset_reason(void)
+{
+    return (int)s_reason;
+}
 
 #define MEMORY_PREFIX "memory/"
 #define MEMORY_INDEX "memory/index.md"
@@ -172,7 +206,7 @@ char *store_boot_note(void)
                               "\"console\" is one that the person sent with /run, \"boot/...\" is a boot script, \"task\" is a "
                               "background task and the text is only its name). "
                               "The script had %u bytes; here are the first %u:\n----\n",
-                              reset_name(esp_reset_reason()), s_last_name, (unsigned)s_last_len, (unsigned)s_last_kept);
+                              reset_name(s_reason), s_last_name, (unsigned)s_last_len, (unsigned)s_last_kept);
         memcpy(b + n, s_last_text, s_last_kept);
         n += s_last_kept;
         n += (size_t)snprintf(b + n, cap - n, "\n----");
@@ -188,7 +222,7 @@ void store_init(void)
     esp_vfs_spiffs_conf_t conf = {.base_path = MOUNT, .partition_label = LABEL, .max_files = 4, .format_if_mount_failed = true};
     esp_timer_create_args_t ta = {.callback = stable, .name = "stable"};
     esp_timer_handle_t t;
-    esp_reset_reason_t r = esp_reset_reason();
+    esp_reset_reason_t r = s_reason;
     bool crash = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT || r == ESP_RST_BROWNOUT ||
                  r == ESP_RST_CPU_LOCKUP;
 

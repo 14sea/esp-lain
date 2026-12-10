@@ -397,9 +397,19 @@ def main():
     if args.reboot:
         b.ask("/reboot", "restarting")
         time.sleep(2)
+        st = None
         if args.ble:
-            b.link_up()
-        print(wait_ready(b))
+            # The bridge sees only after some seconds that the old link is gone. Until then it says that it is
+            # connected, and a command gets no answer. Thus try again until the board answers on the new link.
+            end = time.time() + 45
+            while st is None and time.time() < end:
+                b.link_up()
+                st = wait_ready(b)
+                if st is None:
+                    time.sleep(2)
+        else:
+            st = wait_ready(b)
+        print(st)
         return
     if args.wipe:
         if wait_ready(b) is None:

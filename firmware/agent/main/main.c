@@ -34,14 +34,16 @@
 #include "freertos/task.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
+#include "esp_rom_sys.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "agent.h"
 #include "net.h"
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.14"
+#define VERSION "0.15"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -198,6 +200,18 @@ static void sleep_ms(void *ud, int ms)
 }
 
 static void do_halt(char *reply, size_t rcap);
+
+/* The /reboot command. esp_restart() resets only the two CPUs: the pins and the peripherals keep the state that a
+ * script gave them. (Test of 2026-12-10: a PWM output continued after /reboot, and a pin stayed an output.) A person
+ * who sends /reboot wants a board that does nothing, so this function resets the digital core of the chip, as a reset
+ * through the USB port does: all peripheral registers get their start values. The RTC memory stays, with the record
+ * about the script that ran, and the reset reason is "software" as before. */
+static void restart_chip(void)
+{
+    esp_wifi_stop();    /* leave the access point in the usual way; an error (Wi-Fi was not started) has no importance */
+    esp_rom_software_reset_system();
+    esp_restart();      /* not reached */
+}
 
 static int poll_abort(void *ud)
 {
@@ -734,7 +748,7 @@ static void command(char *line, bool from_ble)
     } else if (strcmp(argv[0], "/reboot") == 0) {
         say("restarting");
         vTaskDelay(pdMS_TO_TICKS(100));     /* let the line go out */
-        esp_restart();
+        restart_chip();
     } else if (strcmp(argv[0], "/peer") == 0 && argc <= 3) {
         char out[200];
         peer_command(argc - 1, argv + 1, from_ble, out, sizeof out);
@@ -906,6 +920,7 @@ static void console_task(void *arg)
 void app_main(void)
 {
     usb_serial_jtag_driver_config_t ucfg = {.rx_buffer_size = 8192, .tx_buffer_size = 8192};
+    store_clean_start();        /* can reset the chip one more time; before all code that uses a peripheral */
     usb_serial_jtag_driver_install(&ucfg);
     s_out_lock = xSemaphoreCreateMutex();
     s_more_lock = xSemaphoreCreateMutex();
