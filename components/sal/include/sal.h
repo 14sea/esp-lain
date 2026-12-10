@@ -80,6 +80,7 @@ void sal_pushvalue(sal_State *S, int idx);
 void sal_checkstack(sal_State *S, int n);
 
 int sal_type(sal_State *S, int idx);
+int sal_rawequal(sal_State *S, int a, int b);    /* 1 if the two values are equal, as the == operator says */
 const char *sal_typename(sal_State *S, int idx);
 int sal_isinteger(sal_State *S, int idx);
 int sal_toboolean(sal_State *S, int idx);

@@ -136,6 +136,12 @@ void ag_script_close(ag_Agent *A);
  * The pictures that the script gave with see() are then in A->pics (A->npics of them); the caller frees A->pics. */
 int ag_script_run(ag_Agent *A, const char *code, size_t len, int timeout_ms, ag_Buf *out);
 #define AG_PICS_MAX 4           /* pictures in the result of one script */
+/* The functions that on_fail registered. A script or one run of a background task started when A->nfail was base and
+ * has ended now. failed not 0: call its functions, the newest first, each one with a time limit of AG_FAIL_MS; a line
+ * for each one that fails goes to note. Then forget them. Returns the number of functions that were called. */
+int ag_fail_end(ag_Agent *A, int base, int failed, ag_Buf *note);
+#define AG_FAIL_MAX 8           /* functions that one script or one run of a task can register */
+#define AG_FAIL_MS 2000
 
 /* ---- Background tasks (ag_task.c) ---- */
 typedef struct ag_Task {
@@ -197,6 +203,10 @@ struct ag_Agent {
     int forget_id;              /* Argument of the protected call that removes a function from the table */
     int stop_upto;              /* ag_tasks_stop_all was called: the tasks with an id up to this one must go; 0 = no request */
     int in_script;              /* A script of the run tool, the platform or a boot file runs now */
+    int nfail;                  /* Functions in the table of on_fail */
+    int fail_base;              /* The entries above this one are from the script or the task run that runs now */
+    int fail_idx;               /* Argument for the two functions that use the table inside a protected call */
+    int in_cleanup;             /* A function from on_fail runs now: only its time limit stops it */
     ag_Buf tasklog;             /* What tasks printed, and the lines about stopped tasks */
     size_t tasklog_lost;        /* Bytes of older output that were dropped */
     int tasklog_bol;            /* The log is at the start of a line */

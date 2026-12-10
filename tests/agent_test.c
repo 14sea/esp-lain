@@ -627,7 +627,7 @@ static void test_session(void)
     memcpy(copy, s1, n1);
     copy[n1] = 0;
     CHECK(strstr(copy, "Device: test rig.\\n\\nYou have one tool") != NULL);
-    CHECK(strstr(copy, "for the first time:\\nhelp([name]), millis(), sleep(ms), see(data)\\nctx.list(), ctx.get(i [, limit]), ctx.count(), ") != NULL);
+    CHECK(strstr(copy, "for the first time:\\nhelp([name]), millis(), sleep(ms), see(data), on_fail(fn)\\nctx.list(), ctx.get(i [, limit]), ctx.count(), ") != NULL);
     CHECK(strstr(copy, "ctx.stats()\\ntask.every(ms, fn [, name [, limit_ms]]), task.after(") != NULL);
     CHECK(strstr(copy, "task.log([clear])\\n\\nBackground tasks: ") != NULL);
     {
@@ -1061,6 +1061,97 @@ static void test_user_control(void)
     ag_close(A);
     ctl_agent = NULL;
     free(t1), free(t2), free(r1), free(r2);
+}
+
+/* on_fail: functions that the harness calls after a script or a run of a task that did not end normally */
+static void test_on_fail(void)
+{
+    static const char line1[] = "\n[harness] The script did not end normally. After it, the harness called 1 function from on_fail.";
+    ag_Agent *A = open_agent();
+    const char *o;
+    char want[400];
+    CHECK(A != NULL);
+    A->cfg.poll = ctl_poll;
+    ctl_agent = A;
+    ctl_calls = ctl_interrupt_at = ctl_stop_at = 0;
+    run(A, "log = {} function stop_a() log[#log + 1] = 'a' end function stop_b() log[#log + 1] = 'b' print('b ran') end");
+
+    /* a normal end: the function is not called, and the next script does not have it */
+    CHECK(strcmp(run(A, "on_fail(stop_a) return 1"), "=> 1") == 0);
+    CHECK(A->nfail == 0);
+    CHECK(strcmp(run(A, "error('x')"), "error: t:1: x") == 0);
+    CHECK(strcmp(run(A, "on_fail(stop_a) pcall(error, 'caught') return #log"), "=> 0") == 0);
+
+    /* an error: the newest function first, the same function one time, their output after the line of the harness */
+    o = run(A, "on_fail(stop_a) on_fail(stop_b) on_fail(stop_a) print('work') error('bad')");
+    CHECK(strcmp(o, "work\nerror: t:1: bad\n[harness] The script did not end normally. After it, the harness called 2 functions from on_fail.\nb ran") == 0);
+    CHECK(strcmp(run(A, "local s = table.concat(log) log = {} return s"), "=> ba") == 0);
+
+    /* the time limit */
+    o = run(A, "on_fail(stop_a) while true do end");
+    snprintf(want, sizeof want, "stopped: time limit exceeded (2000 ms)%s", line1);
+    CHECK(strcmp(o, want) == 0);
+    CHECK(strcmp(run(A, "local s = table.concat(log) log = {} return s"), "=> a") == 0);
+
+    /* a stop by the person: the function runs although the request still stands, and it can sleep */
+    run(A, "function stop_s() sleep(30) log[#log + 1] = 's' end");
+    ctl_calls = 0;
+    ctl_interrupt_at = 10;
+    o = run(A, "on_fail(stop_s) sleep(100000)");
+    snprintf(want, sizeof want, "stopped: interrupted by the user%s", line1);
+    CHECK(strcmp(o, want) == 0);
+    CHECK(A->aborted == 1 && A->in_cleanup == 0);
+    ctl_interrupt_at = 0;
+    A->aborted = 0;
+    CHECK(strcmp(run(A, "local s = table.concat(log) log = {} return s"), "=> s") == 0);
+
+    /* a function that fails and one that does not end: the others still run, and the result tells it */
+    run(A, "function bad() error('worse') end function hang() while true do end end");
+    o = run(A, "on_fail(stop_a) on_fail(bad) on_fail(hang) error('first')");
+    CHECK(strcmp(o, "error: t:1: first\n[harness] The script did not end normally. After it, the harness called 3 functions from on_fail."
+                    "\n[harness] A function from on_fail did not end normally: time limit exceeded (2000 ms)"
+                    "\n[harness] A function from on_fail did not end normally: t:1: worse") == 0);
+    CHECK(strcmp(run(A, "local s = table.concat(log) log = {} return s"), "=> a") == 0);
+    CHECK(strcmp(run(A, "return 1 + 1"), "=> 2") == 0);        /* the time limit of the function is not the one of the next script */
+
+    /* arguments and limits */
+    CHECK(strcmp(run(A, "on_fail(1)"), "error: t:1: on_fail needs a function") == 0);
+    CHECK(strcmp(run(A, "on_fail()"), "error: t:1: on_fail needs a function") == 0);
+    o = run(A, "n = 0 for i = 1, 9 do on_fail(function() n = n + 1 end) end");
+    CHECK(strstr(o, "error: t:1: there are already 8 functions from on_fail\n[harness]") == o && strstr(o, "called 8 functions") != NULL);
+    CHECK(strcmp(run(A, "return n"), "=> 8") == 0);
+    run(A, "function re() r1, r2 = pcall(on_fail, stop_a) end");
+    run(A, "on_fail(re) error('x')");
+    CHECK(strcmp(run(A, "return r1, r2"), "=> false\tt:1: on_fail does not operate in a function that on_fail called") == 0);
+
+    /* a script that removes the table: nothing is called, and the next script operates */
+    o = run(A, "on_fail(stop_a) __on_fail = nil error('gone')");
+    CHECK(strstr(o, "error: t:1: gone") == o);
+    CHECK(strcmp(run(A, "return #log"), "=> 0") == 0 && A->nfail == 0);
+    run(A, "on_fail(stop_a) error('again')");
+    CHECK(strcmp(run(A, "local s = table.concat(log) log = {} return s"), "=> a") == 0);
+
+    /* a background task: the function is for one run. The run with the error calls it; the run without one does not. */
+    run(A, "task.every(20, function() on_fail(stop_a) error('boom') end, 'bad') task.every(20, function() on_fail(stop_b) end, 'good')");
+    net.clock += 30;
+    ag_tasks_run(A);
+    CHECK(ag_tasks_count(A) == 1 && A->nfail == 0 && A->cur_task == 0);
+    CHECK(strcmp(run(A, "task.stop('good') local s = table.concat(log) log = {} return s"), "=> a") == 0);
+    o = run(A, "return task.log(true)");
+    CHECK(strstr(o, "Background task \"bad\" was stopped: error: t:1: boom\n") != NULL && strstr(o, "on_fail") == NULL);
+    /* a function of a task that fails: a line in the log of the tasks */
+    run(A, "task.after(20, function() on_fail(bad) while true do end end, 'spin', 30)");
+    net.clock += 30;
+    ag_tasks_run(A);
+    o = run(A, "return task.log(true)");
+    CHECK(strstr(o, "Background task \"spin\": A function from on_fail did not end normally: t:1: worse\n") != NULL);
+    CHECK(strstr(o, "Background task \"spin\" was stopped: time limit exceeded (30 ms)\n") != NULL);
+
+    /* a task that fails during the sleep of a script: its function runs then; the function of the script, which ends normally, does not */
+    o = run(A, "on_fail(stop_b) task.after(10, function() on_fail(stop_a) error('t') end) sleep(100) return table.concat(log)");
+    CHECK(strcmp(o, "=> a") == 0 && A->nfail == 0 && A->fail_base == 0);
+    ctl_agent = NULL;
+    ag_close(A);
 }
 
 /* A script function of the platform that waits: it must see the time limit through ag_script_left. */
@@ -1912,6 +2003,7 @@ int main(void)
     test_open_alloc();
     test_turn_alloc();
     test_pictures();
+    test_on_fail();
     net_reset(1);
     if (failures)
         printf("agent FAILED %d/%d\n", checks - failures, checks);

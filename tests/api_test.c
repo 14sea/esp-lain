@@ -176,6 +176,21 @@ static void test_basic(void)
     sal_pop(S, 5);
     CHECK(sal_gettop(S) == top);
 
+    /* comparison without a script */
+    sal_pushinteger(S, 3);
+    sal_pushnumber(S, 3.0);
+    sal_pushstring(S, "3");
+    CHECK(sal_rawequal(S, -3, -2) == 1 && sal_rawequal(S, -2, -1) == 0 && sal_rawequal(S, -1, -1) == 1);
+    sal_pop(S, 3);
+    sal_getglobal(S, "t");
+    sal_getglobal(S, "t");
+    sal_newtable(S);
+    sal_getglobal(S, "print");
+    sal_getglobal(S, "print");
+    CHECK(sal_rawequal(S, -5, -4) == 1 && sal_rawequal(S, -4, -3) == 0 && sal_rawequal(S, -2, -1) == 1 && sal_rawequal(S, -3, -1) == 0);
+    sal_pop(S, 5);
+    CHECK(sal_gettop(S) == top);
+
     /* tables */
     sal_getglobal(S, "t");
     CHECK(sal_type(S, -1) == SAL_TTABLE && sal_len(S, -1) == 3);

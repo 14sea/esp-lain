@@ -32,12 +32,16 @@ static void capture(void *ud, const char *s, size_t n)
 static void hook(sal_State *S, void *ud)
 {
     ag_Agent *A = ud;
-    if (A->cfg.poll && A->cfg.poll(A->cfg.plat_ud)) {
-        A->aborted = 1;
-        sal_abort(S, AG_MSG_INTERRUPT);
+    /* Always called: the platform also gives the CPU to its other tasks there. */
+    int stop = A->cfg.poll && A->cfg.poll(A->cfg.plat_ud);
+    if (!A->in_cleanup) {       /* a function from on_fail must do its work also after a stop request; it has a short time limit */
+        if (stop) {
+            A->aborted = 1;
+            sal_abort(S, AG_MSG_INTERRUPT);
+        }
+        if (A->stop_upto && A->cur_task && A->cur_task <= A->stop_upto)     /* the task that runs now must go too */
+            sal_abort(S, AG_MSG_STOP_ALL);
     }
-    if (A->stop_upto && A->cur_task && A->cur_task <= A->stop_upto)     /* the task that runs now must go too */
-        sal_abort(S, AG_MSG_STOP_ALL);
     if (A->deadline && A->cfg.now_ms(A->cfg.plat_ud) > A->deadline)
         sal_abort(S, "time limit exceeded");
 }
@@ -67,7 +71,7 @@ static int f_sleep(sal_State *S, int nargs)
         hook(S, A);
         if (left <= 0)
             break;
-        if (!A->cur_task) {     /* the background tasks that are due run here; a task that sleeps does not run other tasks */
+        if (!A->cur_task && !A->in_cleanup) {   /* the background tasks that are due run here; a task that sleeps does not run other tasks */
             next = ag_tasks_poll(A, 1);
             left = end - A->cfg.now_ms(A->cfg.plat_ud);
             if (left <= 0)
@@ -363,7 +367,112 @@ static int f_see(sal_State *S, int nargs)
     return 1;
 }
 
-static const sal_Reg base_funcs[] = {{"help", f_help}, {"millis", f_millis}, {"sleep", f_sleep}, {"see", f_see}, {NULL, NULL}};
+/* ---- Functions for an end that is not normal ---- */
+
+/* A script that the time limit or the person stops cannot run code of its own after that: pcall does not catch the
+ * stop. A driver that started a clock or a transfer then leaves it on. Thus a script can register functions, and the
+ * harness calls them after such an end. They are in a global table (index -> function), as the functions of the
+ * background tasks are: the interpreter has no registry. */
+#define FAIL_TABLE "__on_fail"
+
+static int f_on_fail(sal_State *S, int nargs)
+{
+    ag_Agent *A = agent_of(S);
+    int i;
+    if (nargs < 1 || sal_type(S, 1) != SAL_TFUNCTION)
+        sal_error(S, "on_fail needs a function");
+    if (A->in_cleanup)
+        sal_error(S, "on_fail does not operate in a function that on_fail called");
+    sal_getglobal(S, FAIL_TABLE);
+    if (sal_type(S, -1) != SAL_TTABLE) {
+        sal_pop(S, 1);
+        sal_newtable(S);
+        sal_pushvalue(S, -1);
+        sal_setglobal(S, FAIL_TABLE);
+    }
+    for (i = A->fail_base + 1; i <= A->nfail; i++) {    /* a driver function that runs many times registers one entry */
+        int same;
+        sal_geti(S, -1, i);
+        same = sal_rawequal(S, -1, 1);
+        sal_pop(S, 1);
+        if (same)
+            return 0;
+    }
+    if (A->nfail - A->fail_base >= AG_FAIL_MAX)
+        sal_error(S, "there are already %d functions from on_fail", AG_FAIL_MAX);
+    sal_pushvalue(S, 1);
+    sal_seti(S, -2, A->nfail + 1);
+    A->nfail++;
+    return 0;
+}
+
+/* Calls entry A->fail_idx. An entry that a script removed from the table is not an error. */
+static int f_fail_call(sal_State *S, int nargs)
+{
+    ag_Agent *A = agent_of(S);
+    (void)nargs;
+    sal_getglobal(S, FAIL_TABLE);
+    if (sal_type(S, -1) != SAL_TTABLE)
+        return 0;
+    sal_geti(S, -1, A->fail_idx);
+    if (sal_type(S, -1) == SAL_TFUNCTION)
+        sal_call(S, 0, 0);
+    return 0;
+}
+
+/* Removes the entries above A->fail_idx. */
+static int f_fail_forget(sal_State *S, int nargs)
+{
+    ag_Agent *A = agent_of(S);
+    int i;
+    (void)nargs;
+    sal_getglobal(S, FAIL_TABLE);
+    if (sal_type(S, -1) == SAL_TTABLE)
+        for (i = A->nfail; i > A->fail_idx; i--) {
+            sal_pushnil(S);
+            sal_seti(S, -2, i);
+        }
+    return 0;
+}
+
+int ag_fail_end(ag_Agent *A, int base, int failed, ag_Buf *note)
+{
+    sal_State *S = A->S;
+    int top = sal_gettop(S), called = 0, i;
+    if (A->nfail <= base)
+        return 0;
+    if (failed) {
+        int64_t saved = A->deadline;
+        int was = A->in_cleanup;
+        A->in_cleanup = 1;
+        for (i = A->nfail; i > base; i--) {
+            int st;
+            A->fail_idx = i;
+            A->deadline = A->cfg.now_ms(A->cfg.plat_ud) + AG_FAIL_MS;
+            sal_pushcfunction(S, f_fail_call);
+            st = sal_pcall(S, 0, 0);
+            called++;
+            if (st != SAL_OK) {
+                const char *msg = sal_tolstring(S, -1, NULL);
+                agb_printf(note, "\n[harness] A function from on_fail did not end normally: %.160s", msg ? msg : "(error value is not a string)");
+                if (st == SAL_ERRLIMIT && msg && strcmp(msg, "time limit exceeded") == 0)
+                    agb_printf(note, " (%d ms)", AG_FAIL_MS);
+            }
+            sal_settop(S, top);
+        }
+        A->in_cleanup = was;
+        A->deadline = saved;
+    }
+    A->fail_idx = base;
+    sal_pushcfunction(S, f_fail_forget);
+    sal_pcall(S, 0, 0);
+    sal_settop(S, top);
+    A->nfail = base;
+    return called;
+}
+
+static const sal_Reg base_funcs[] = {{"help", f_help}, {"millis", f_millis},   {"sleep", f_sleep},
+                                     {"see", f_see},   {"on_fail", f_on_fail}, {NULL, NULL}};
 static const sal_Reg ctx_funcs[] = {{"count", f_ctx_count}, {"get", f_ctx_get},         {"list", f_ctx_list},
                                     {"drop", f_ctx_drop},   {"compact", f_ctx_compact}, {"stats", f_ctx_stats},
                                     {NULL, NULL}};
@@ -406,12 +515,21 @@ int ag_script_open(ag_Agent *A)
               "picture stays in the conversation, and all its bytes go to the API again with each request (a third more than its size), so "
               "requests become slower: remove old pictures with ctx.drop or ctx.compact when you do not need them. Operates only in a script "
               "that you run in a turn: not in a background task and not in a boot script.");
+    ag_adddoc(A, "on_fail", "(fn)",
+              "Registers a function for the script that runs now. If this script does not end normally (an error that no pcall caught, the time "
+              "limit, the memory limit, a stop by the person), the harness calls fn() after it. pcall cannot catch a stop, so this is the only "
+              "code of yours that runs then. Use it in a driver before it starts something that must not stay on, for example a clock, an output "
+              "or a DMA transfer: on_fail(M.stop). After a normal end, the function is not called and is forgotten: each script registers again. "
+              "The functions run in the opposite order, each one with a time limit of 2 seconds, and background tasks do not run during that "
+              "time. The same function registered two times runs one time. At most 8 functions. In a background task, the function is for that "
+              "run of the task. The result of the script tells you how many functions ran and which ones failed.");
     ag_adddoc(A, "ctx.list", "()", "Returns one line for each stored message: index, role, size, start of the text.");
     ag_adddoc(A, "ctx.get", "(i [, limit])", "Returns role, text, size in bytes of message i. The text is cut at limit bytes (default 2000).");
     ag_adddoc(A, "ctx.count", "()", "Number of stored messages.");
     ag_adddoc(A, "ctx.drop", "(i [, j])", "Deletes messages i..j at once. What remains must start with a user message and alternate, and a script call must keep its result. Returns the new count.");
     ag_adddoc(A, "ctx.compact", "(summary)", "When this script ends, replaces the whole conversation with the summary and the output of this script.");
     ag_adddoc(A, "ctx.stats", "()", "Returns a table: messages, bytes, tokens (context size at the last request), requests, spent_usd, cap_usd.");
+    A->nfail = A->fail_base = A->in_cleanup = 0;
     ag_task_open(A);
     if (A->cfg.setup_script)
         A->cfg.setup_script(A, A->S, A->cfg.setup_ud);
@@ -435,9 +553,9 @@ void ag_script_close(ag_Agent *A)
 static int run_chunk(ag_Agent *A, const char *code, size_t len, const char *chunkname, int timeout_ms, ag_Buf *res)
 {
     sal_State *S = A->S;
-    ag_Buf full;
-    size_t limit = A->cfg.result_limit;
-    int st, failed = 0, i, n;
+    ag_Buf full, note;
+    size_t limit = A->cfg.result_limit, out0;
+    int st, failed = 0, i, n, base = A->nfail, saved_base = A->fail_base, called;
 
     if (timeout_ms <= 0)
         timeout_ms = A->cfg.script_timeout_ms;
@@ -452,16 +570,23 @@ static int run_chunk(ag_Agent *A, const char *code, size_t len, const char *chun
     A->in_script = 1;
     if (A->cfg.script_mark)
         A->cfg.script_mark(A->cfg.plat_ud, code, len, chunkname);
+    A->fail_base = base;
     st = sal_load(S, code, len, chunkname);
     if (st == SAL_OK)
         st = sal_pcall(S, 0, SAL_MULTRET);
+    /* The functions from on_fail run before the mark goes: a reset during one of them is a reset in this script.
+     * The error message of the script stays on the stack below them. */
+    out0 = A->out.len;
+    agb_init(&note, A);
+    called = ag_fail_end(A, base, st != SAL_OK, &note);
+    A->fail_base = saved_base;
     if (A->cfg.script_mark)
         A->cfg.script_mark(A->cfg.plat_ud, NULL, 0, NULL);
     A->in_script = 0;
     A->deadline = 0;
 
     agb_init(&full, A);
-    agb_put(&full, A->out.p, A->out.len);
+    agb_put(&full, A->out.p, out0);
     if (A->out_dropped)
         agb_printf(&full, "\n[output stopped: %lu more bytes were printed]\n", (unsigned long)A->out_dropped);
     if (st != SAL_OK) {
@@ -473,6 +598,17 @@ static int run_chunk(ag_Agent *A, const char *code, size_t len, const char *chun
         agb_puts(&full, msg ? msg : "(error value is not a string)");
         if (st == SAL_ERRLIMIT && msg && strcmp(msg, "time limit exceeded") == 0)
             agb_printf(&full, " (%d ms)", timeout_ms);
+        if (called) {
+            agb_printf(&full, "\n[harness] The script did not end normally. After it, the harness called %d function%s from on_fail.", called,
+                       called == 1 ? "" : "s");
+            if (A->out.len > out0) {    /* what they printed */
+                agb_putc(&full, '\n');
+                agb_put(&full, A->out.p + out0, A->out.len - out0);
+                if (full.len && full.p[full.len - 1] == '\n')
+                    full.len--;
+            }
+            agb_put(&full, note.p, note.len);
+        }
     } else if ((n = sal_gettop(S)) > 0) {
         if (full.len && full.p[full.len - 1] != '\n')
             agb_putc(&full, '\n');
@@ -499,9 +635,10 @@ static int run_chunk(ag_Agent *A, const char *code, size_t len, const char *chun
         agb_printf(res, "\n[... %lu bytes omitted ...]\n", (unsigned long)(full.len - head - tail));
         agb_put(res, full.p + full.len - tail, tail);
     }
-    if (full.oom)
+    if (full.oom || note.oom)
         res->oom = 1;
     agb_free(&full);
+    agb_free(&note);
     agb_reset(&A->out);
     return failed;
 }

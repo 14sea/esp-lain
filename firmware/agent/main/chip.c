@@ -208,12 +208,13 @@ static void add_cam(void)
 {
     add("\nRegisters of the camera part, offsets: CAM_CTRL 0x%X (bit %d: 1 = stop when the GDMA FIFO is full; bits %d to %d: threshold of the VSYNC "
         "filter; bit %d update: write 1 after a change of this register; bit %d: 1 = an edge of VSYNC ends the data of GDMA (suc_eof), 0 = the "
-        "byte count in CAM_CTRL1 does; bits %d to %d: clock divider N, CAM_CLK = source / N; bits %d and %d: clock source, 0 = off, 3 = 160 MHz), "
+        "byte count in CAM_CTRL1 does; bits %d to %d: clock divider N, CAM_CLK = source / N; bits %d to %d and %d to %d: b and a of a fraction, CAM_CLK = source / (N + b / a), 0 and 0 = no fraction; bits %d and %d: clock source, 0 = off, 3 = 160 MHz), "
         "CAM_CTRL1 0x%X (bits 0 to 15: byte count - 1; bit %d inverts PCLK; bit %d VSYNC filter on; bit %d: 1 = 16 data pins, 0 = 8; bits %d, %d, "
         "%d invert H_ENABLE, H_SYNC, VSYNC; bit %d: 1 = H_SYNC is used too; bit %d start; bit %d reset; bit %d FIFO reset), CAM_RGB_YUV 0x%X (0 = "
         "no conversion), INT_RAW 0x%X and INT_CLR 0x%X (bit %d VSYNC, bit %d H_SYNC).\n",
         CAM_OFF(CAM_CTRL), LCD_CAM_CAM_STOP_EN_S, LCD_CAM_CAM_VSYNC_FILTER_THRES_S, LCD_CAM_CAM_VSYNC_FILTER_THRES_S + 2, LCD_CAM_CAM_UPDATE_S,
-        LCD_CAM_CAM_VS_EOF_EN_S, LCD_CAM_CAM_CLKM_DIV_NUM_S, LCD_CAM_CAM_CLKM_DIV_NUM_S + 7, LCD_CAM_CAM_CLK_SEL_S, LCD_CAM_CAM_CLK_SEL_S + 1,
+        LCD_CAM_CAM_VS_EOF_EN_S, LCD_CAM_CAM_CLKM_DIV_NUM_S, LCD_CAM_CAM_CLKM_DIV_NUM_S + 7, LCD_CAM_CAM_CLKM_DIV_B_S, LCD_CAM_CAM_CLKM_DIV_B_S + 5,
+        LCD_CAM_CAM_CLKM_DIV_A_S, LCD_CAM_CAM_CLKM_DIV_A_S + 5, LCD_CAM_CAM_CLK_SEL_S, LCD_CAM_CAM_CLK_SEL_S + 1,
         CAM_OFF(CAM_CTRL1), LCD_CAM_CAM_CLK_INV_S, LCD_CAM_CAM_VSYNC_FILTER_EN_S, LCD_CAM_CAM_2BYTE_EN_S, LCD_CAM_CAM_DE_INV_S,
         LCD_CAM_CAM_HSYNC_INV_S, LCD_CAM_CAM_VSYNC_INV_S, LCD_CAM_CAM_VH_DE_MODE_EN_S, LCD_CAM_CAM_START_S, LCD_CAM_CAM_RESET_S,
         LCD_CAM_CAM_AFIFO_RESET_S, CAM_OFF(CAM_RGB_YUV), CAM_OFF(LC_DMA_INT_RAW), CAM_OFF(LC_DMA_INT_CLR), LCD_CAM_CAM_VSYNC_INT_RAW_S,
@@ -318,6 +319,6 @@ void chip_setup_script(ag_Agent *A, sal_State *S)
               "Returns facts about the chip as text, taken from the ESP-IDF headers: for a peripheral (\"i2s0\", \"spi2\", \"uart1\", ...) the address "
               "of its registers, its clock bit and reset bit, its signal numbers for the GPIO matrix and its GDMA peripheral number; \"pins\" tells how "
               "to connect a signal to a pin; \"gdma\" gives the registers of a GDMA channel and the descriptor format. Without name: the list of "
-              "names. Read these numbers here before you operate a peripheral with reg; do not take them from memory. The bit fields of the registers "
+              "names. Read these numbers here before you operate a peripheral with reg; do not take them from memory. They come from the header files of ESP-IDF for this chip: where your memory or a document gives a different number, the number here is the correct one. The bit fields of the registers "
               "of a peripheral are not included (only \"lcd_cam\" has the ones of the camera part).");
 }

@@ -67,6 +67,11 @@ int sal_type(sal_State *S, int idx)
     return map[idx2val(S, idx)->t];
 }
 
+int sal_rawequal(sal_State *S, int a, int b)
+{
+    return salx_equal(idx2val(S, a), idx2val(S, b));
+}
+
 const char *sal_typename(sal_State *S, int idx)
 {
     return salx_typename(idx2val(S, idx));

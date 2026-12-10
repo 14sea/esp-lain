@@ -201,7 +201,7 @@ static void run_task(ag_Agent *A, ag_Task *t, int nested)
 {
     sal_State *S = A->S;
     int64_t saved = A->deadline, t0 = now(A);
-    int top = sal_gettop(S), id = t->id, st;
+    int top = sal_gettop(S), id = t->id, st, base = A->nfail, saved_base = A->fail_base;
     char label[64], name[sizeof t->name];
 
     /* Before any state changes: inside sleep() the stack of the script can be full, and the error leaves this function. */
@@ -214,8 +214,20 @@ static void run_task(ag_Agent *A, ag_Task *t, int nested)
         snprintf(label, sizeof label, "background task \"%s\"", name);
         A->cfg.script_mark(A->cfg.plat_ud, label, strlen(label), "task");
     }
+    A->fail_base = base;
     sal_pushcfunction(S, f_tramp);
     st = sal_pcall(S, 0, 0);
+    if (A->nfail > base) {      /* the run registered functions with on_fail; the error message stays on the stack below them */
+        ag_Buf note;
+        agb_init(&note, A);
+        if (ag_fail_end(A, base, st != SAL_OK, &note) && note.len > 11) {
+            char line[240];     /* the note without its line end and "[harness] " */
+            snprintf(line, sizeof line, "Background task \"%s\": %.*s", name, (int)(note.len - 11 < 180 ? note.len - 11 : 180), note.p + 11);
+            log_line(A, line);
+        }
+        agb_free(&note);
+    }
+    A->fail_base = saved_base;
     if (!nested && A->cfg.script_mark)
         A->cfg.script_mark(A->cfg.plat_ud, NULL, 0, NULL);
     A->cur_task = 0;
