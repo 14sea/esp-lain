@@ -20,72 +20,88 @@
 #define I2C_MAX 1024
 #define I2C_TIMEOUT_MS 100
 
-static i2c_master_bus_handle_t s_bus;
-static i2c_master_dev_handle_t s_dev;   /* the device that was used last; the driver needs one handle for each address */
-static int s_dev_addr = -1;
-static uint32_t s_i2c_hz;
+/* The chip has two I2C controllers. Each function takes the bus number (0 or 1) as its last argument, and uses
+ * bus 0 without it: a camera on one pair of pins and a sensor on a different pair then do not change the setup
+ * of each other. */
+#define I2C_BUSES 2
+static struct {
+    i2c_master_bus_handle_t bus;
+    i2c_master_dev_handle_t dev;    /* the device that was used last; the driver needs one handle for each address */
+    int dev_addr;
+    uint32_t hz;
+} s_i2c[I2C_BUSES];
 
-static void i2c_down(void)
+static void i2c_down(int b)
 {
-    if (s_dev)
-        i2c_master_bus_rm_device(s_dev);
-    if (s_bus)
-        i2c_del_master_bus(s_bus);
-    s_dev = NULL;
-    s_bus = NULL;
-    s_dev_addr = -1;
+    if (s_i2c[b].dev)
+        i2c_master_bus_rm_device(s_i2c[b].dev);
+    if (s_i2c[b].bus)
+        i2c_del_master_bus(s_i2c[b].bus);
+    s_i2c[b].dev = NULL;
+    s_i2c[b].bus = NULL;
+    s_i2c[b].dev_addr = -1;
 }
 
-/* i2c.setup(sda, scl [, hz]) */
+/* The bus number in argument `arg` (default 0) */
+static int i2c_bus(sal_State *S, int nargs, int arg)
+{
+    int64_t b = sal_optinteger(S, nargs, arg, 0);
+    if (b < 0 || b >= I2C_BUSES)
+        sal_error(S, "the I2C bus number is 0 or 1");
+    return (int)b;
+}
+
+/* i2c.setup(sda, scl [, hz [, bus]]) */
 static int f_i2c_setup(sal_State *S, int nargs)
 {
-    i2c_master_bus_config_t bc = {.i2c_port = I2C_NUM_0, .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7};
+    i2c_master_bus_config_t bc = {.clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7};
     int64_t hz = sal_optinteger(S, nargs, 3, 100000);
+    int b = i2c_bus(S, nargs, 4);
+    bc.i2c_port = b;
     bc.sda_io_num = board_check_pin(S, 1);
     bc.scl_io_num = board_check_pin(S, 2);
     bc.flags.enable_internal_pullup = true;
     if (hz < 1000 || hz > 1000000)
         sal_error(S, "the bus speed must be 1000 to 1000000 Hz");
-    i2c_down();
-    if (i2c_new_master_bus(&bc, &s_bus) != ESP_OK) {
-        s_bus = NULL;
+    i2c_down(b);
+    if (i2c_new_master_bus(&bc, &s_i2c[b].bus) != ESP_OK) {
+        s_i2c[b].bus = NULL;
         return board_fail(S, "cannot start the I2C bus on these pins");
     }
-    s_i2c_hz = (uint32_t)hz;
+    s_i2c[b].hz = (uint32_t)hz;
     sal_pushboolean(S, 1);
     return 1;
 }
 
+/* i2c.stop([bus]) */
 static int f_i2c_stop(sal_State *S, int nargs)
 {
-    (void)S;
-    (void)nargs;
-    i2c_down();
+    i2c_down(i2c_bus(S, nargs, 1));
     return 0;
 }
 
-/* Returns the device handle for the address in argument `arg`, or NULL. */
-static i2c_master_dev_handle_t i2c_dev(sal_State *S, int arg)
+/* Returns the device handle on bus b for the address in argument `arg`, or NULL. */
+static i2c_master_dev_handle_t i2c_dev(sal_State *S, int b, int arg)
 {
-    i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .scl_speed_hz = s_i2c_hz};
+    i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .scl_speed_hz = s_i2c[b].hz};
     int64_t addr = sal_checkinteger(S, arg);
-    if (!s_bus)
-        sal_error(S, "call i2c.setup first");
+    if (!s_i2c[b].bus)
+        sal_error(S, b ? "call i2c.setup for bus 1 first" : "call i2c.setup first");
     if (addr < 0 || addr > 127)
         sal_error(S, "an I2C address is 0 to 127 (7 bits, without the read/write bit)");
-    if (s_dev && s_dev_addr == (int)addr)
-        return s_dev;
-    if (s_dev)
-        i2c_master_bus_rm_device(s_dev);
-    s_dev = NULL;
-    s_dev_addr = -1;
+    if (s_i2c[b].dev && s_i2c[b].dev_addr == (int)addr)
+        return s_i2c[b].dev;
+    if (s_i2c[b].dev)
+        i2c_master_bus_rm_device(s_i2c[b].dev);
+    s_i2c[b].dev = NULL;
+    s_i2c[b].dev_addr = -1;
     dc.device_address = (uint16_t)addr;
-    if (i2c_master_bus_add_device(s_bus, &dc, &s_dev) != ESP_OK) {
-        s_dev = NULL;
+    if (i2c_master_bus_add_device(s_i2c[b].bus, &dc, &s_i2c[b].dev) != ESP_OK) {
+        s_i2c[b].dev = NULL;
         return NULL;
     }
-    s_dev_addr = (int)addr;
-    return s_dev;
+    s_i2c[b].dev_addr = (int)addr;
+    return s_i2c[b].dev;
 }
 
 static int i2c_result(sal_State *S, esp_err_t e)
@@ -95,18 +111,17 @@ static int i2c_result(sal_State *S, esp_err_t e)
     return board_fail(S, e == ESP_ERR_TIMEOUT ? "timeout (is the bus stuck?)" : "no answer from the device (%s)", esp_err_to_name(e));
 }
 
-/* i2c.scan() -> list of the addresses that answer */
+/* i2c.scan([bus]) -> list of the addresses that answer */
 static int f_i2c_scan(sal_State *S, int nargs)
 {
-    int addr, n = 0;
-    (void)nargs;
-    if (!s_bus)
-        sal_error(S, "call i2c.setup first");
+    int addr, n = 0, b = i2c_bus(S, nargs, 1);
+    if (!s_i2c[b].bus)
+        sal_error(S, b ? "call i2c.setup for bus 1 first" : "call i2c.setup first");
     sal_newtable(S);
     for (addr = 0x08; addr <= 0x77; addr++) {
         if ((addr & 15) == 0)
             ag_script_left(S);
-        if (i2c_master_probe(s_bus, (uint16_t)addr, 20) == ESP_OK) {
+        if (i2c_master_probe(s_i2c[b].bus, (uint16_t)addr, 20) == ESP_OK) {
             sal_pushinteger(S, addr);
             sal_seti(S, -2, ++n);
         }
@@ -114,13 +129,12 @@ static int f_i2c_scan(sal_State *S, int nargs)
     return 1;
 }
 
-/* i2c.write(addr, data) */
+/* i2c.write(addr, data [, bus]) */
 static int f_i2c_write(sal_State *S, int nargs)
 {
     size_t len;
-    i2c_master_dev_handle_t dev = i2c_dev(S, 1);
+    i2c_master_dev_handle_t dev = i2c_dev(S, i2c_bus(S, nargs, 3), 1);
     const char *data = sal_checklstring(S, 2, &len);
-    (void)nargs;
     ag_script_left(S);      /* each call can wait for the bus: look at the time limit */
     if (len == 0 || len > I2C_MAX)
         sal_error(S, "write 1 to %d bytes", I2C_MAX);
@@ -132,12 +146,12 @@ static int f_i2c_write(sal_State *S, int nargs)
     return 1;
 }
 
-/* i2c.read(addr, n)  and  i2c.xfer(addr, data, n): write, repeated start, read */
-static int i2c_read(sal_State *S, bool with_write)
+/* i2c.read(addr, n [, bus])  and  i2c.xfer(addr, data, n [, bus]): write, repeated start, read */
+static int i2c_read(sal_State *S, int nargs, bool with_write)
 {
     static uint8_t buf[I2C_MAX];
     size_t wlen = 0;
-    i2c_master_dev_handle_t dev = i2c_dev(S, 1);
+    i2c_master_dev_handle_t dev = i2c_dev(S, i2c_bus(S, nargs, with_write ? 4 : 3), 1);
     const char *data = with_write ? sal_checklstring(S, 2, &wlen) : NULL;
     int64_t n = sal_checkinteger(S, with_write ? 3 : 2);
     esp_err_t e;
@@ -158,14 +172,12 @@ static int i2c_read(sal_State *S, bool with_write)
 
 static int f_i2c_read(sal_State *S, int nargs)
 {
-    (void)nargs;
-    return i2c_read(S, false);
+    return i2c_read(S, nargs, false);
 }
 
 static int f_i2c_xfer(sal_State *S, int nargs)
 {
-    (void)nargs;
-    return i2c_read(S, true);
+    return i2c_read(S, nargs, true);
 }
 
 /* ---------------- Peripheral registers ---------------- */
@@ -394,7 +406,8 @@ void periph_setup_script(ag_Agent *A, sal_State *S)
 {
     int i;
     /* A new script state starts with the peripherals released; the old state can have left them in use. */
-    i2c_down();
+    i2c_down(0);
+    i2c_down(1);
     ws_down();
     for (i = 0; i < PWM_SLOTS; i++)
         pwm_free(i);
@@ -405,12 +418,12 @@ void periph_setup_script(ag_Agent *A, sal_State *S)
     sal_register(S, "adc", adc_funcs);
     sal_register(S, "pwm", pwm_funcs);
     sal_register(S, "ws2812", ws_funcs);
-    ag_adddoc(A, "i2c.setup", "(sda, scl [, hz])", "Starts the I2C bus as master on two pins, with the internal pull-ups. Default 100000 Hz. Returns true, or nil and a message.");
-    ag_adddoc(A, "i2c.stop", "()", "Releases the I2C bus and its pins.");
-    ag_adddoc(A, "i2c.scan", "()", "Returns a list of the 7-bit addresses (8 to 119) that answer.");
-    ag_adddoc(A, "i2c.write", "(addr, data)", "Writes the bytes of the string data to a device. Returns true, or nil and a message.");
-    ag_adddoc(A, "i2c.read", "(addr, n)", "Reads n bytes from a device. Returns a string, or nil and a message.");
-    ag_adddoc(A, "i2c.xfer", "(addr, data, n)", "Writes data, then reads n bytes after a repeated start (the usual way to read a register). Returns a string, or nil and a message.");
+    ag_adddoc(A, "i2c.setup", "(sda, scl [, hz [, bus]])", "Starts an I2C bus as master on two pins, with the internal pull-ups. Default 100000 Hz. There are two buses, 0 and 1: each i2c function takes the bus number as its last argument and uses bus 0 without it. Use bus 1 for a second pair of pins, so that the two do not replace each other. Returns true, or nil and a message.");
+    ag_adddoc(A, "i2c.stop", "([bus])", "Releases the I2C bus and its pins.");
+    ag_adddoc(A, "i2c.scan", "([bus])", "Returns a list of the 7-bit addresses (8 to 119) that answer.");
+    ag_adddoc(A, "i2c.write", "(addr, data [, bus])", "Writes the bytes of the string data to a device. Returns true, or nil and a message.");
+    ag_adddoc(A, "i2c.read", "(addr, n [, bus])", "Reads n bytes from a device. Returns a string, or nil and a message.");
+    ag_adddoc(A, "i2c.xfer", "(addr, data, n [, bus])", "Writes data, then reads n bytes after a repeated start (the usual way to read a register). Returns a string, or nil and a message.");
     ag_adddoc(A, "reg.read", "(addr)", "Returns the 32-bit value of a peripheral register (0x60000000 to 0x600D0FFC). A wrong address can crash the board.");
     ag_adddoc(A, "reg.write", "(addr, value [, mask])", "Writes a peripheral register. With mask, only the bits that are 1 in mask change. eFuse, SPI0 and SPI1 are read-only; the USB serial port is not available.");
     ag_adddoc(A, "adc.read", "(pin)", "Reads the voltage on GPIO 1 to 10 (0 to about 3100 mV). Returns millivolts and the raw 12-bit value.");

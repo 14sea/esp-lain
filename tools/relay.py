@@ -12,8 +12,12 @@ and looks at nothing: the Wi-Fi credentials and the API key go through it to the
 are not stored on this computer. One client at a time.
 
 The serial port is opened one time, in a sequence that does not reset the board, and stays
-open between clients. If the port goes away (the board was flashed), the relay opens it again;
-that can reset the board one time.
+open between clients. If the port goes away (the board was flashed), the relay closes the
+client and opens the port again; that can reset the board one time. What the board sends
+while no client is connected is read and dropped.
+
+Limit: each user of the computer with the board can connect to 127.0.0.1. Use the relay only
+on a computer where you trust the other users.
 
 Needs pyserial.
 """
@@ -27,11 +31,12 @@ import serial
 
 def open_serial(path):
     while True:
+        s = serial.Serial()
         try:
-            s = serial.Serial()
             s.port = path
             s.baudrate = 115200
             s.timeout = 0
+            s.write_timeout = 2         # a board that does not read must not stop the relay
             # Same sequence as chat.py: the kernel raises DTR and RTS on open, and the board
             # resets on "RTS on, DTR off". So drop RTS first and DTR second.
             s.dtr = True
@@ -40,7 +45,15 @@ def open_serial(path):
             s.dtr = False
             return s
         except (serial.SerialException, OSError):
+            close(s)
             time.sleep(0.5)
+
+
+def close(x):
+    try:
+        x.close()
+    except (serial.SerialException, OSError):
+        pass
 
 
 def main():
@@ -53,44 +66,60 @@ def main():
     srv.bind(("127.0.0.1", port))
     srv.listen(1)
     ser = open_serial(path)
+    cli = None
     print("READY %s -> 127.0.0.1:%d" % (path, port), flush=True)
     while True:
-        cli, _ = srv.accept()
-        cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
-            ser.reset_input_buffer()        # output that nobody read is not for the next client
-        except (serial.SerialException, OSError):
-            ser = open_serial(path)
-        while True:
+            r, _, _ = select.select([cli or srv, ser], [], [], 1.0)
+        except (OSError, ValueError):
+            # One of the two is not usable. Find out which one, and do not loop on it.
             try:
-                r, _, _ = select.select([cli, ser], [], [], 1.0)
+                select.select([ser], [], [], 0)
             except (OSError, ValueError):
-                r = [ser]                   # the serial port is gone: the read below finds out
-            if cli in r:
-                try:
-                    d = cli.recv(4096)
-                except OSError:
-                    d = b""
-                if not d:
-                    break
+                close(ser)
+                ser = open_serial(path)
+            if cli:
+                close(cli)
+                cli = None
+            continue
+        if srv in r:
+            cli, _ = srv.accept()
+            cli.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            cli.settimeout(5)               # a client that does not read is closed, and does not stop the relay
+        if cli and cli in r:
+            try:
+                d = cli.recv(4096)
+            except OSError:
+                d = b""
+            if not d:
+                close(cli)
+                cli = None
+            else:
                 try:
                     ser.write(d)
+                except serial.SerialTimeoutException:
+                    pass                    # the board did not take the bytes: they are lost
                 except (serial.SerialException, OSError):
-                    ser.close()
+                    close(ser)
                     ser = open_serial(path)
-            if ser in r:
+                    close(cli)              # the client must know that the board was away
+                    cli = None
+        if ser in r:
+            try:
+                d = ser.read(4096)
+            except (serial.SerialException, OSError):
+                close(ser)
+                ser = open_serial(path)
+                if cli:
+                    close(cli)
+                    cli = None
+                continue
+            if d and cli:                   # with no client, the output is dropped
                 try:
-                    d = ser.read(4096)
-                except (serial.SerialException, OSError):
-                    ser.close()
-                    ser = open_serial(path)
-                    continue
-                if d:
-                    try:
-                        cli.sendall(d)
-                    except OSError:
-                        break
-        cli.close()
+                    cli.sendall(d)
+                except OSError:
+                    close(cli)
+                    cli = None
 
 
 if __name__ == "__main__":

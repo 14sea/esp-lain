@@ -24,13 +24,18 @@ typedef struct ag_Agent ag_Agent;
 /* Same convention as sal_Alloc: nsize == 0 frees; ptr == NULL allocates new */
 typedef void *(*ag_Alloc)(void *ud, void *ptr, size_t osize, size_t nsize);
 
-/* A TLS connection. Each request opens it once and closes it once. */
+/* A TLS connection. There is one at a time. Without ag_Config.keep_alive, each request opens it once and closes it
+ * once. With keep_alive, the harness keeps it open after a complete answer and sends the next request on it. */
 typedef struct ag_Transport {
     void *ud;
     int (*open)(void *ud, const char *host, int port);          /* 0 = success; <0 = failure */
     int (*write)(void *ud, const void *data, size_t len);       /* 0 = all written; <0 = failure */
     int (*read)(void *ud, void *buf, size_t cap);               /* >0 = byte count; 0 = peer closed; <0 = failure */
     void (*close)(void *ud);
+    /* Optional (can be NULL): as read, but waits ms milliseconds at most; -2 = no data in that time. With keep_alive,
+     * the harness uses it to read the few bytes that end a response after the last event of the model. Without
+     * it, the connection is kept only when these bytes came together with that event. */
+    int (*read_ms)(void *ud, void *buf, size_t cap, int ms);
 } ag_Transport;
 
 /* Events for the UI. s is not 0-terminated; its length is n. */
@@ -47,6 +52,10 @@ enum {
 typedef void (*ag_EventFn)(void *ud, int ev, const char *s, size_t n);
 
 typedef struct ag_Config {
+    /* Not 0: keep the connection to the API open between requests. This saves the start of a TLS connection (1 to
+     * 2 seconds on an ESP32-S3) for each request after the first one. A connection that was idle for more than
+     * 30 seconds is not used again. */
+    int keep_alive;
     ag_Alloc alloc;             /* NULL = realloc/free */
     void *alloc_ud;
     ag_Transport transport;
@@ -103,6 +112,7 @@ typedef struct ag_Stats {
     int64_t in_tokens, out_tokens, cache_read_tokens, cache_write_tokens;   /* Totals */
     int64_t spent_nusd;         /* Estimated total spending (nano-USD) */
     int thinking_dropped;       /* Thinking blocks the API dropped because the history was changed, total */
+    int connections;            /* Connections that were opened; with keep_alive this is less than the requests */
 } ag_Stats;
 
 /* The API host and path for a model name (the two can be NULL if not wanted). The platform uses the host to know if a
@@ -110,6 +120,10 @@ typedef struct ag_Stats {
 void ag_provider(const char *model, const char **host, const char **path);
 
 ag_Agent *ag_open(const ag_Config *cfg);        /* Returns NULL on failure */
+/* Closes the connection that keep_alive holds open, if there is one. For the platform: call it when the network
+ * or the credentials change. It is not necessary: a connection that is of no use any more is found at the next
+ * request, and a new one is opened. Call it in the task that calls ag_turn. */
+void ag_disconnect(ag_Agent *A);
 void ag_close(ag_Agent *A);
 
 /* The user says one sentence; run until the model stops calling tools. 0 = normal end; <0 = error (reported through AG_EV_ERROR) */

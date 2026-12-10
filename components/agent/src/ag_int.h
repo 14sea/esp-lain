@@ -16,6 +16,9 @@
 #define AG_MAX_LINE (2u * 1024 * 1024)      /* Longest SSE line */
 #define AG_MAX_HEADER 8192
 #define AG_MAX_TASKS 16
+/* keep_alive: a connection that nobody used for this time is not used again. A router or the server can drop an idle
+ * connection without a message, and a request on it would then wait for the read timeout of the platform. */
+#define AG_KEEP_IDLE_MS 30000
 #define AG_SESSION_CAP 8192                 /* Most bytes that cfg.session_text can add to the system prompt */
 
 /* ---- Growable byte buffer. On out of memory, oom is set and later appends do nothing; check it once when done ---- */
@@ -87,6 +90,7 @@ typedef void (*ag_EmitFn)(ag_Agent *A, void *ud, void (*sink)(void *sud, const c
 typedef int (*ag_BodyFn)(void *ud, const char *data, size_t n);     /* Non-0 return = not wanted, stop */
 int ag_http_post(ag_Agent *A, ag_Http *h, const char *path, ag_EmitFn emit, void *emit_ud,
                  ag_BodyFn body, void *body_ud, char *err, size_t errcap);
+void ag_http_close(ag_Agent *A);    /* closes the connection that is kept for the next request, if there is one */
 
 /* SSE line splitter: feed bytes in; fn is called once for each data: line */
 typedef struct ag_Sse {
@@ -95,6 +99,7 @@ typedef struct ag_Sse {
     void *ud;
 } ag_Sse;
 int ag_sse_feed(ag_Sse *s, const char *data, size_t n);
+int ag_sse_flush(ag_Sse *s);        /* at the end of the stream: a last line without a line end */
 
 /* ---- Result of one API request ---- */
 typedef struct ag_Reply {
@@ -185,6 +190,9 @@ struct ag_Agent {
     int tnote_more, tnote_sent_more;    /* Lines that did not fit into tnote */
 
     ag_Stats st;
+    int conn_up;                /* keep_alive: the transport is open and no response is in progress on it */
+    char conn_host[80];         /* the host of that connection */
+    int64_t conn_idle_ms;       /* the time (cfg.now_ms) when its last response ended */
     int turn;                   /* Request number */
     char meter[360];            /* Meter line of the previous request; the next user message carries it */
 };

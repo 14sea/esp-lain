@@ -10,6 +10,7 @@
 void board_setup_script(ag_Agent *A, sal_State *S, void *ud);
 int board_check_pin(sal_State *S, int arg);             /* raises a script error if the script may not use this pin */
 int board_fail(sal_State *S, const char *fmt, ...);     /* pushes nil and a message; returns 2 */
+void board_log_record_init(void);       /* starts the record of the ESP-IDF log lines for sys.log(); call it one time, early */
 void *board_tmp(size_t n);      /* work buffer in PSRAM; the next call frees it, so an error exit cannot leak it */
 /* For /halt: stops all PWM outputs, makes an input again each pin that a script made an output with gpio.mode, and
  * stops the DMA channels that scripts have. Call it in the agent task only. I2C, the WS2812 pin and pins and

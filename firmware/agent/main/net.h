@@ -11,9 +11,13 @@ void net_forget(void);                  /* disconnect and erase the credentials 
 bool net_has_wifi(void);                /* credentials were already given */
 bool net_up(void);                      /* an IP address was already obtained */
 bool net_wait_up(int timeout_ms);
-const char *net_ip(void);
+#define NET_IP_LEN 16
+#define NET_ERR_LEN 48
+/* These two copy the text into the buffer of the caller and return the buffer: the Wi-Fi events change the text in
+ * a different task. */
+const char *net_ip(char buf[NET_IP_LEN]);
 int net_rssi(void);
-const char *net_last_error(void);       /* reason of the last disconnect */
+const char *net_last_error(char buf[NET_ERR_LEN]);      /* reason of the last disconnect */
 /* Scan and give the name of each network to fn (duplicates removed) */
 int net_scan(void (*fn)(void *ud, const char *ssid, int rssi, bool enterprise), void *ud);
 

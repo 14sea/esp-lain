@@ -41,7 +41,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.10"
+#define VERSION "0.11"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -66,6 +66,8 @@ static char s_key[200];
 static char s_model[64] = "claude-opus-5-5";
 static char s_effort[16] = "high";
 static int64_t s_cap_nusd = 2000000000LL;
+/* The agent task changes the model, the effort and the cap (/set), and the console task reads them for /status. */
+static portMUX_TYPE s_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* ---- Output ---- */
 static bool s_usb_stuck;        /* a write did not fit: nobody reads the USB port (changes only under s_out_lock) */
@@ -254,18 +256,26 @@ static void on_event(void *ud, int ev, const char *s, size_t n)
     }
 }
 
+/* Facts about pins that are the same on each board with this chip */
+#define CHIP_PINS \
+    "The chip reads GPIO 0, 3, 45 and 46 at a reset to select its start mode (GPIO 0 low at that moment starts the " \
+    "download mode): a device on these pins must not drive them during a reset. GPIO 43 (TX) and 44 (RX) are " \
+    "UART0, where the boot loader writes its messages. "
+
 /* The first part of the text is different for each board (menuconfig: esp-lain, Board). */
 static const char PLATFORM[] =
 #if CONFIG_LAIN_BOARD_S3_UNKNOWN
     "a board with an ESP32-S3 (dual core, 240 MHz), 8 MB PSRAM and 16 MB flash, FreeRTOS from ESP-IDF v5.3, "
     "connected to the network by Wi-Fi. The firmware does not know which board this is: nothing is known about the "
     "devices that are connected to the pins of the chip. GPIO 19 and 20 are the USB port, and GPIO 26 to 37 connect "
-    "the flash and the PSRAM; scripts cannot use these pins. A script can reach the "
+    "the flash and the PSRAM; scripts cannot use these pins. " CHIP_PINS "A script can reach the "
 #else
     "a Freenove ESP32-S3-WROOM CAM board: ESP32-S3 (dual core, 240 MHz), 8 MB PSRAM, 16 MB flash, FreeRTOS from "
     "ESP-IDF v5.3, connected to the network by Wi-Fi. On the board there are an OV2640 camera, a microSD slot, a WS2812 "
     "RGB LED on GPIO 48 and an LED on GPIO 2. The camera has no driver in the firmware: its SCCB (I2C) bus is on SDA 4 "
-    "and SCL 5, XCLK on 15, D0-D7 on 11, 9, 8, 10, 12, 18, 17, 16, VSYNC 6, HREF 7, PCLK 13. A script can reach the "
+    "and SCL 5, XCLK on 15, D0-D7 on 11, 9, 8, 10, 12, 18, 17, 16, VSYNC 6, HREF 7, PCLK 13. The microSD slot has "
+    "no driver either: it is connected for the 1-bit SD mode, CLK on 39, CMD on 38, D0 on 40. " CHIP_PINS
+    "A script can reach the "
 #endif
     "hardware through the functions listed by help(): GPIO, I2C, ADC, PWM, WS2812, the peripheral registers of the "
     "chip, memory and channels for DMA, TCP connections, and files. The firmware has no driver for I2S, SPI, UART, "
@@ -390,6 +400,7 @@ static bool agent_start(void)
     c.spend_cap_nusd = s_cap_nusd;
     c.platform = PLATFORM;
     c.setup_script = board_setup_script;
+    c.keep_alive = 1;           /* the start of a TLS connection takes 1 to 2 seconds on this chip */
     s_agent = ag_open(&c);
     return s_agent != NULL;
 }
@@ -441,13 +452,17 @@ static void agent_command(char *line, char *reply, size_t rcap)
                 memset(s_key, 0, sizeof s_key);
                 say("api key erased: the new model uses %s; send /key again", new_host);
             }
+            taskENTER_CRITICAL(&s_cfg_mux);
             strcpy(s_model, argv[2]);
+            taskEXIT_CRITICAL(&s_cfg_mux);
         } else if (strcmp(argv[1], "effort") == 0) {
             if (!ident_ok(argv[2], sizeof s_effort - 1)) {
                 snprintf(reply, rcap, bad_name, "effort", (int)sizeof s_effort - 1);
                 return;
             }
+            taskENTER_CRITICAL(&s_cfg_mux);
             strcpy(s_effort, argv[2]);
+            taskEXIT_CRITICAL(&s_cfg_mux);
         } else if (strcmp(argv[1], "cap") == 0) {
             char *end;
             double cap = strtod(argv[2], &end);
@@ -457,7 +472,9 @@ static void agent_command(char *line, char *reply, size_t rcap)
                 snprintf(reply, rcap, "error: /set cap takes a number from 0.01 to 10000");
                 return;
             }
+            taskENTER_CRITICAL(&s_cfg_mux);
             s_cap_nusd = (int64_t)(cap * 100.0 + 0.5) * 10000000LL;
+            taskEXIT_CRITICAL(&s_cfg_mux);
         } else {
             snprintf(reply, rcap, "error: /set model|effort|cap <value>");
             return;
@@ -580,7 +597,8 @@ static void agent_task(void *arg)
             } else if (!net_has_wifi()) {
                 snprintf(reply, sizeof reply, "error: no Wi-Fi credentials yet; send /wifi or /eap");
             } else if (!net_wait_up(20000)) {
-                snprintf(reply, sizeof reply, "error: Wi-Fi is not connected (%s)", net_last_error()[0] ? net_last_error() : "still trying");
+                char err[NET_ERR_LEN];
+                snprintf(reply, sizeof reply, "error: Wi-Fi is not connected (%s)", net_last_error(err)[0] ? err : "still trying");
             } else if (!agent_start()) {
                 snprintf(reply, sizeof reply, "error: cannot start the agent (out of memory or bad model/effort name)");
             } else {
@@ -639,16 +657,22 @@ static void scan_cb(void *ud, const char *ssid, int rssi, bool enterprise)
 static void status(void)
 {
     size_t fs_total, fs_used;
-    char ble[112];
+    char ble[112], ip[NET_IP_LEN], err[NET_ERR_LEN], model[sizeof s_model], effort[sizeof s_effort];
+    int64_t cap;
     store_usage(&fs_total, &fs_used);
     ble_info(ble, sizeof ble);
+    taskENTER_CRITICAL(&s_cfg_mux);
+    strcpy(model, s_model);
+    strcpy(effort, s_effort);
+    cap = s_cap_nusd;
+    taskEXIT_CRITICAL(&s_cfg_mux);
     say("status version=%s wifi=%s ip=%s rssi=%d key=%s busy=%d model=%s effort=%s cap=%d.%02d heap=%u psram=%u safe=%d fs=%u/%u tasks=%d %s", VERSION,
-        !net_has_wifi() ? "none" : net_up() ? "up" : "connecting", net_ip(), net_rssi(), s_key[0] ? "set" : "none", (int)s_busy, s_model,
-        s_effort, (int)(s_cap_nusd / 1000000000), (int)(s_cap_nusd % 1000000000 / 10000000),
+        !net_has_wifi() ? "none" : net_up() ? "up" : "connecting", net_ip(ip), net_rssi(), s_key[0] ? "set" : "none", (int)s_busy, model,
+        effort, (int)(cap / 1000000000), (int)(cap % 1000000000 / 10000000),
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         (int)store_safe_mode(), (unsigned)fs_used, (unsigned)fs_total, (int)s_ntasks, ble);
-    if (net_has_wifi() && !net_up() && net_last_error()[0])
-        say("wifi: %s", net_last_error());
+    if (net_has_wifi() && !net_up() && net_last_error(err)[0])
+        say("wifi: %s", err);
 }
 
 static void stats(char *reply, size_t rcap)
@@ -660,8 +684,8 @@ static void stats(char *reply, size_t rcap)
     }
     ag_stats(s_agent, &st);
     snprintf(reply, rcap,
-             "stats requests=%d messages=%d context_bytes=%u context_tokens=%d in=%d cache_read=%d cache_write=%d out=%d spent=$%d.%04d dropped=%d",
-             st.requests, st.messages, (unsigned)st.context_bytes, (int)st.context_tokens, (int)st.in_tokens, (int)st.cache_read_tokens,
+             "stats requests=%d connections=%d messages=%d context_bytes=%u context_tokens=%d in=%d cache_read=%d cache_write=%d out=%d spent=$%d.%04d dropped=%d",
+             st.requests, st.connections, st.messages, (unsigned)st.context_bytes, (int)st.context_tokens, (int)st.in_tokens, (int)st.cache_read_tokens,
              (int)st.cache_write_tokens, (int)st.out_tokens, (int)(st.spent_nusd / 1000000000), (int)(st.spent_nusd % 1000000000 / 100000),
              st.thinking_dropped);
 }
@@ -738,8 +762,10 @@ static void command(char *line, bool from_ble)
         memset(pw, 0, sizeof pw);
         if (ok)
             say("wifi credentials stored in RAM; connecting");
-        else
-            say("error: the Wi-Fi driver refused these credentials: %s", net_last_error());
+        else {
+            char err[NET_ERR_LEN];
+            say("error: the Wi-Fi driver refused these credentials: %s", net_last_error(err));
+        }
     } else if (strcmp(argv[0], "/eap") == 0 && argc == 4) {
         char ssid[33], id[96], pw[65];
         bool ok;
@@ -752,8 +778,10 @@ static void command(char *line, bool from_ble)
         memset(id, 0, sizeof id);
         if (ok)
             say("wifi credentials stored in RAM; connecting");
-        else
-            say("error: the Wi-Fi driver refused these credentials: %s", net_last_error());
+        else {
+            char err[NET_ERR_LEN];
+            say("error: the Wi-Fi driver refused these credentials: %s", net_last_error(err));
+        }
     } else if (strcmp(argv[0], "/key") == 0 && argc == 2) {
         if (strlen(argv[1]) < 20 || strlen(argv[1]) >= sizeof s_key) {
             say("error: that does not look like an API key");
@@ -869,6 +897,7 @@ void app_main(void)
     s_out_lock = xSemaphoreCreateMutex();
     s_more_lock = xSemaphoreCreateMutex();
     s_msgs = xQueueCreate(1, sizeof(char *));
+    board_log_record_init();
     /* The agent task first: its stack is one large block of internal RAM, and Wi-Fi leaves no block of this size. */
     TaskHandle_t agent = NULL;
     bool agent_ok = xTaskCreatePinnedToCore(agent_task, "agent", AGENT_STACK, NULL, 5, &agent, 1) == pdPASS;

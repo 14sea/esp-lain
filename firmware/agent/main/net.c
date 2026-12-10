@@ -25,10 +25,28 @@ static const char *TAG = "net";
 
 static EventGroupHandle_t s_ev;
 static esp_timer_handle_t s_retry;
-static bool s_have, s_started;
+static volatile bool s_have;
+static bool s_started;
 static int s_retries;
-static char s_ip[16] = "0.0.0.0";
-static char s_err[48] = "";
+/* The Wi-Fi events, the console task and the agent task use these two texts: read and write them with the lock. */
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static char s_ip[NET_IP_LEN] = "0.0.0.0";
+static char s_err[NET_ERR_LEN] = "";
+
+static void set_text(char *dst, size_t cap, const char *src)
+{
+    taskENTER_CRITICAL(&s_mux);
+    strlcpy(dst, src, cap);
+    taskEXIT_CRITICAL(&s_mux);
+}
+
+static const char *get_text(char *buf, size_t cap, const char *src)
+{
+    taskENTER_CRITICAL(&s_mux);
+    strlcpy(buf, src, cap);
+    taskEXIT_CRITICAL(&s_mux);
+    return buf;
+}
 static struct {
     char ssid[33], identity[96], password[65];
     bool eap;
@@ -45,11 +63,13 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *d = data;
         int shift, delay;
+        char err[NET_ERR_LEN];
         xEventGroupClearBits(s_ev, BIT_UP);
-        strcpy(s_ip, "0.0.0.0");
+        set_text(s_ip, sizeof s_ip, "0.0.0.0");
         if (!s_have)
             return;
-        snprintf(s_err, sizeof s_err, "disconnected, reason %d", d->reason);
+        snprintf(err, sizeof err, "disconnected, reason %d", d->reason);
+        set_text(s_err, sizeof s_err, err);
         shift = s_retries < 5 ? s_retries : 5;
         s_retries++;
         delay = 1000 << shift;      /* 1 s, 2 s, ... up to 32 s */
@@ -61,9 +81,11 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
 static void on_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     const ip_event_got_ip_t *e = data;
-    snprintf(s_ip, sizeof s_ip, IPSTR, IP2STR(&e->ip_info.ip));
+    char ip[NET_IP_LEN];
+    snprintf(ip, sizeof ip, IPSTR, IP2STR(&e->ip_info.ip));
+    set_text(s_ip, sizeof s_ip, ip);
     s_retries = 0;
-    s_err[0] = 0;
+    set_text(s_err, sizeof s_err, "");
     xEventGroupSetBits(s_ev, BIT_UP);
 }
 
@@ -143,11 +165,11 @@ bool net_set_wifi(const char *ssid, const char *identity, const char *password)
     }
     if (e != ESP_OK) {
         net_forget();
-        snprintf(s_err, sizeof s_err, "%s", esp_err_to_name(e));
+        set_text(s_err, sizeof s_err, esp_err_to_name(e));
         return false;
     }
     s_retries = 0;
-    s_err[0] = 0;
+    set_text(s_err, sizeof s_err, "");
     s_have = true;
     esp_wifi_connect();
     return true;
@@ -168,9 +190,9 @@ bool net_wait_up(int timeout_ms)
     return s_ev && (xEventGroupWaitBits(s_ev, BIT_UP, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms)) & BIT_UP) != 0;
 }
 
-const char *net_ip(void)
+const char *net_ip(char buf[NET_IP_LEN])
 {
-    return s_ip;
+    return get_text(buf, NET_IP_LEN, s_ip);
 }
 
 int net_rssi(void)
@@ -179,9 +201,9 @@ int net_rssi(void)
     return (net_up() && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
 }
 
-const char *net_last_error(void)
+const char *net_last_error(char buf[NET_ERR_LEN])
 {
-    return s_err;
+    return get_text(buf, NET_ERR_LEN, s_err);
 }
 
 int net_scan(void (*fn)(void *ud, const char *ssid, int rssi, bool enterprise), void *ud)
@@ -320,6 +342,28 @@ static int tls_read(void *ud, void *buf, size_t cap)
     }
 }
 
+/* For the harness when it keeps a connection open: the last bytes of a response, with a short wait */
+static int tls_read_ms(void *ud, void *buf, size_t cap, int ms)
+{
+    int n, fd = -1;
+    if (!s_tls)
+        return -1;
+    if (esp_tls_get_bytes_avail(s_tls) <= 0) {
+        fd_set r;
+        struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
+        if (esp_tls_get_conn_sockfd(s_tls, &fd) != ESP_OK || fd < 0)
+            return -1;
+        FD_ZERO(&r);
+        FD_SET(fd, &r);
+        if (select(fd + 1, &r, NULL, NULL, &tv) == 0)
+            return -2;
+    }
+    n = esp_tls_conn_read(s_tls, buf, cap);
+    if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE)
+        return -2;
+    return n < 0 ? -1 : n;
+}
+
 static void tls_close(void *ud)
 {
     if (s_tls) {
@@ -335,4 +379,5 @@ void net_transport(ag_Transport *t)
     t->write = tls_write;
     t->read = tls_read;
     t->close = tls_close;
+    t->read_ms = tls_read_ms;
 }

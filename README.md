@@ -10,7 +10,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.10. Tested on two board types. |
+| Board firmware (`firmware/agent`) | Version 0.11. Tested on two board types. |
 | Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory and channels for DMA, facts about the chip, TCP, files. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
 | Memory of the model in flash, reset record | Complete. Tested on the board. |
@@ -162,6 +162,7 @@ The design uses these ideas from the FreeHand project of Microsoft Research (MIT
 - The model sets the time limit of each script (`timeout_ms`).
 - The harness adds a `[harness]` line to each user message. The line gives the request number, the context size, the token counts, the cost, the memory use and the number of background tasks.
 - The harness does not compact the conversation automatically. The model does this with script functions.
+- With `keep_alive` in `ag_Config`, the harness keeps the TLS connection open after a complete answer and sends the subsequent request on it. The firmware and the host program set this. The harness opens a new connection when the server closed the old one, when the old one was idle for more than 30 seconds, after an error, and when the API host changes. `/stats` shows the number of connections.
 
 ### System prompt
 
@@ -245,9 +246,9 @@ The name of the model selects the API host, the path and the prices for the cost
 
 | Group | Functions |
 |---|---|
-| `sys` | `info`, `micros`, `delay_us` |
+| `sys` | `info`, `micros`, `delay_us`, `log` |
 | `gpio` | `mode`, `read`, `write` |
-| `i2c` | `setup`, `stop`, `scan`, `write`, `read`, `xfer` |
+| `i2c` | `setup`, `stop`, `scan`, `write`, `read`, `xfer` (two buses: the last argument is the bus number, 0 or 1; without it, bus 0) |
 | `adc` | `read` (GPIO 1 to 10) |
 | `pwm` | `start`, `stop` (10 Hz to 40 MHz; also the clock for an external device) |
 | `ws2812` | `write` |
@@ -260,6 +261,7 @@ The name of the model selects the API host, the path and the prices for the cost
 
 - An input or output function that fails gives `nil` and a message. An incorrect argument causes an error.
 - A function that waits obeys the time limit of the script.
+- `sys.log()` gives the newest warnings and errors that ESP-IDF and its drivers wrote (a maximum of 4096 bytes, the oldest line first). `sys.log(true)` also empties this record. These lines also go to the USB console. The lines of the I2C driver are off, because a device that does not answer is usual, so they are not in the record.
 - `fs.list([prefix])` gives a sorted list of file names. `fs.size(name)` gives the size of one file.
 - GPIO 19 and 20 (USB) and GPIO 22 to 37 are not available. The chip has no GPIO 22 to 25, and GPIO 26 to 37 connect the flash and the PSRAM.
 - `reg.write` does not accept the eFuse registers, because a write to eFuse is permanent. It also does not accept the SPI0 and SPI1 registers. The registers of the USB serial port are not available. These blocks prevent accidents only: other registers (for example DMA) can get to the same hardware.
@@ -289,6 +291,16 @@ The model keeps what it must know later in files in flash.
 - The rules tell the model to write an entry immediately, because a reset can occur at any time. They also tell the model what to record and what not to record. For example, the model must not record credentials.
 - `/reset` and `/forget` do not change the memory files. `/wipe` deletes them.
 
+### Board profile
+
+The file `board.md` in flash is for the facts that the owner of the board gives: which device is on which pin, and what a script must not do.
+
+- When a conversation starts, the firmware puts a copy of the file into the system prompt, after the memory. The copy has a maximum of 2048 bytes and complete lines only.
+- The prompt tells the model that the file is correct where it disagrees with the description of the board or with the memory, and that the model changes the file only when the person tells it to.
+- `/wipe` does not delete the file.
+- Write the file with `tools/files.py`, or with `fs.write` in a `/run` script.
+- A board that the firmware does not know can thus use the build `s3unknown` and a `board.md` file. A new firmware is not necessary.
+
 ### Reset record
 
 While a script runs, the firmware keeps the text of the script in RTC memory. A reset does not erase RTC memory. The firmware does not write this record to flash.
@@ -302,7 +314,7 @@ While a script runs, the firmware keeps the text of the script in RTC memory. A 
 ### Background tasks on the board
 
 - When the board is idle, a task starts a maximum of approximately 10 ms late.
-- While the board opens a connection to the API, a task can be approximately 1 to 2 seconds late.
+- While the board opens a connection to the API, a task can be approximately 1 to 2 seconds late. The firmware keeps the connection for the subsequent requests (see "Harness"), so this occurs at the first request and after a pause of 30 seconds or more.
 - A boot script must start each task that must run after a reset.
 - `/reset` does not stop the tasks. `/set` starts the script state again. Thus it removes the tasks and runs the boot scripts again.
 - The firmware runs the commands `/run`, `/set`, `/reset`, `/wipe`, `/forget` and `/stats` in the same FreeRTOS task as the scripts. Thus a command waits until the current run of a background task ends.
@@ -392,7 +404,7 @@ ssh -L 15556:127.0.0.1:5556 user@host python3 -u /tmp/relay.py /dev/serial/by-id
 python tools/chat.py --port socket://127.0.0.1:15556 "your message"     # in a second terminal
 ```
 
-`tools/relay.py` copies bytes between the serial port and a TCP port on `127.0.0.1`. It does not store data. The SSH tunnel is the only connection to it. `tools/flash_remote.sh` removes its copy of the application file from the other computer when it stops.
+`tools/relay.py` copies bytes between the serial port and a TCP port on `127.0.0.1`. It does not store data. The SSH tunnel is the only connection to it. `tools/flash_remote.sh` puts its copy of the application file into a new directory on the other computer that only the user can read, and removes the directory when it stops. It refuses a host name, a port name or a file name that contains characters with a special function in a shell.
 
 ## The script language: sal
 
@@ -466,7 +478,7 @@ make test       # runs all the tests
 1. It runs each script test three times: usual, with a garbage collection before each instruction (`-g`), and with the address and undefined-behavior sanitizers. A test passes only if the exit code is 0 and the output is the one line that shows success.
 2. It runs the limit tests and the error tests, and compares the exit code and the error message.
 3. It runs the C interface test. This test makes each memory allocation fail in turn. It makes sure that there is no crash and no memory leak.
-4. It runs the harness test (`tests/agent_test.c`). This test uses a simulated network connection. It does not connect to the API.
+4. It runs the harness test (`tests/agent_test.c`). This test uses a simulated network connection. It does not connect to the API. It also makes each memory allocation of `ag_open` and of a full turn fail in turn.
 
 The harness can also run on the host computer with the real API:
 
@@ -593,6 +605,21 @@ Control by the user while the board works (firmware 0.9):
 | Two esp-lain boards in range, and the bridge has keys for one of them. The two boards restarted 3 times. | Satisfactory. The bridge connected to its board each time. The other board counted no failed pairing. Before the change, we saw one time that the bridge connected to the other board, and the pairing failed. |
 
 We could not make a network that stalls, so the read that stalls has a host test only (`tests/agent_test.c`).
+
+Connection that stays open, board profile, log record, second I2C bus (firmware 0.11, 2026-12-10):
+
+| Item | Result |
+|---|---|
+| A turn with 2 requests (the answer, then two scripts), then 2 short turns in less than 30 seconds, one of them through Bluetooth | Satisfactory. 4 requests on 1 connection. The requests on the open connection took 1.0, 0.7 and 0.6 seconds. |
+| A short turn after a pause of 33 seconds | Satisfactory. The firmware opened a new connection. The request took 2.2 seconds. |
+| `board.md` with a test word and a pin that must not be used | Satisfactory. The model gave the two facts without a script. |
+| `sys.log()` after a Wi-Fi setting that the Wi-Fi library refuses | Satisfactory. The record had the warning of the library (130 bytes). `sys.log(true)` emptied the record. |
+| Bus 0 on the camera pins (4 and 5), bus 1 on GPIO 1 and 2 with no device | Satisfactory. Bus 0 found the camera at address 48 and read its ID (38) before and after the use of bus 1. Bus 1 found nothing and reported "no answer". After `i2c.stop(1)`, bus 0 continued to operate. |
+| The Bluetooth link after the change of the timers (see `TODO.md`, E4): 1 restart, the bridge connects, 1 turn | Satisfactory. Interval 100 ms. Not tested: a new pairing, and the timer that ends a pairing that takes too long. |
+| `tools/relay.py` after its change: 3 relays, more than 15 connections one after the other | Satisfactory. Not tested: a serial port that goes away while a client is connected. |
+| `tools/flash_remote.sh` after its change | Satisfactory. 3 boards written. No file stayed on the other computer. |
+
+Free internal RAM with Wi-Fi up, Bluetooth connected and the API connection open: 57.2 KB. The buffers of TLS are in PSRAM.
 
 Partition table, watchdog, DMA and facts about the chip (firmware 0.9):
 

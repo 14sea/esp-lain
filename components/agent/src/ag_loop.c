@@ -266,6 +266,7 @@ void ag_close(ag_Agent *A)
     ag_Agent tmp;
     if (!A)
         return;
+    ag_http_close(A);
     ag_script_close(A);
     agc_clear(A);
     if (A->msgs)
@@ -295,6 +296,11 @@ static void drop_open_calls(ag_Agent *A)
 {
     if (A->nmsg && A->msgs[A->nmsg - 1].role == 'a' && (A->msgs[A->nmsg - 1].flags & MSG_TOOL_USE))
         agc_pop(A);
+}
+
+void ag_disconnect(ag_Agent *A)
+{
+    ag_http_close(A);
 }
 
 void ag_reset(ag_Agent *A)

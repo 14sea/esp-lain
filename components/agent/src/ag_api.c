@@ -184,11 +184,15 @@ static void block_stop(Stream *st)
         agb_puts(c, ",\"input\":");
         /* The input arrives while it is generated and the server did not check it: it must be one complete JSON object, else record an empty object
          * (when run, it returns an error result because there is no code, and the model sends it again) */
-        if (st->a.len && st->a.p[0] == '{' && agj_skip(st->a.p, st->a.p + st->a.len, &e) == 0 &&
-            all_space(e, (size_t)(st->a.p + st->a.len - e)))
-            agb_put(c, st->a.p, (size_t)(e - st->a.p));
-        else
-            agb_puts(c, "{}");
+        {
+            const char *in = st->a.p, *ine = st->a.p + st->a.len;
+            while (in < ine && (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n'))
+                in++;                   /* white space before the object is correct JSON */
+            if (in < ine && *in == '{' && agj_skip(in, ine, &e) == 0 && all_space(e, (size_t)(ine - e)))
+                agb_put(c, in, (size_t)(e - in));
+            else
+                agb_puts(c, "{}");
+        }
         agb_putc(c, '}');
         r->flags |= MSG_TOOL_USE;
         break;
@@ -254,6 +258,10 @@ static int on_event(void *ud, const char *p, size_t n)
                 agj_strn(st->id, sizeof st->id, v, ve);
             if (agj_get(cb, cbe, "name", &v, &ve))
                 agj_strn(st->name, sizeof st->name, v, ve);
+            /* The input usually starts as {} and comes in pieces after this. If the start has a complete input
+             * already, keep it. */
+            if (agj_get(cb, cbe, "input", &v, &ve) && ve - v > 2 && *v == '{' && !all_space(v + 1, (size_t)(ve - v - 2)))
+                agb_put(&st->a, v, (size_t)(ve - v));
         } else {            /* Unknown block (redacted_thinking, fallback...) is kept unchanged; it must not be missing when sent back */
             st->btype = B_RAW;
             agb_put(&st->a, cb, (size_t)(cbe - cb));
@@ -273,6 +281,8 @@ static int on_event(void *ud, const char *p, size_t n)
         if (agj_get(p, end, "usage", &v, &ve))
             usage(r, v, ve);
     } else if (agj_streq(t, te, "message_stop")) {
+        if (st->btype != B_NONE)        /* a block that got no stop event: close it, so that its text is kept */
+            block_stop(st);
         st->done = 1;
         return 1;
     } else if (agj_streq(t, te, "error")) {
@@ -342,6 +352,8 @@ int ag_api_request(ag_Agent *A, ag_Reply *r)
         }
     }
     rc = ag_http_post(A, &h, A->cfg.api_path, emit_request, NULL, on_body, &st, err, sizeof err);
+    if (rc == 0 && h.status == 200 && !st.done && !r->err[0])
+        ag_sse_flush(&st.sse);          /* the last event can come without a line end */
     if (h.status && h.status != 200) {
         api_error(r, h.status, st.errbody.p ? st.errbody.p : "", st.errbody.p ? st.errbody.p + st.errbody.len : "");
         if (h.retry_after > 0 && r->retryable)      /* only for a status that permits a new try (not 400, 401...) */

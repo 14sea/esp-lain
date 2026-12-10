@@ -567,11 +567,16 @@ static void patch_chain(FuncState *fs, int list)
     }
 }
 
+#define KDEDUP 256
+
 static int addk(FuncState *fs, const Value *v)
 {
     Proto *p = fs->p;
     int i;
-    for (i = 0; i < p->nk; i++) {
+    /* Look for an equal constant only in the newest KDEDUP ones. A search through all of them makes the compile time
+     * of N different constants grow with N * N, and no limit of a script stops the compiler (it runs inside one
+     * instruction of load). A constant that comes again after many others gets a second slot: this costs 16 bytes. */
+    for (i = p->nk > KDEDUP ? p->nk - KDEDUP : 0; i < p->nk; i++) {
         const Value *k = &p->k[i];
         if (k->t != v->t)
             continue;

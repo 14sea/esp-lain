@@ -148,9 +148,11 @@ size_t salx_arraybytes(sal_State *S, size_t n, size_t size)
 
 uint32_t salx_strhash(const char *s, size_t len)
 {
-    /* long strings are sampled, not scanned in full */
+    /* Each byte counts up to 1023 bytes. Longer strings are sampled (approximately 1024 bytes of them): the hash
+     * is calculated for each new string, and this keeps the cost small for large texts. Thus many long keys that
+     * are different only in bytes that are not sampled make a table slow. */
     uint32_t h = 2166136261u ^ (uint32_t)len;
-    size_t step = (len >> 6) + 1, i;
+    size_t step = (len >> 10) + 1, i;
     for (i = 0; i < len; i += step)
         h = (h ^ (uint8_t)s[i]) * 16777619u;
     return h;

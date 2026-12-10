@@ -4,6 +4,7 @@
  * Key file: it only needs a key starting with sk-; other content is ignored. A Claude key (sk-ant-) goes to the Claude
  * API only, and a different key does not go there. The key stays in memory only and is never printed.
  */
+#include <poll.h>
 #include <errno.h>
 #include <netdb.h>
 #include <signal.h>
@@ -86,6 +87,18 @@ static int tls_read(void *ud, void *buf, size_t cap)
     if (n > 0)
         return n;
     return SSL_get_error(t->ssl, n) == SSL_ERROR_ZERO_RETURN ? 0 : -1;
+}
+
+/* As tls_read, with a short wait: -2 if no data came */
+static int tls_read_ms(void *ud, void *buf, size_t cap, int ms)
+{
+    Tls *t = ud;
+    if (!SSL_pending(t->ssl)) {
+        struct pollfd p = {.fd = t->fd, .events = POLLIN};
+        if (poll(&p, 1, ms) == 0)
+            return -2;
+    }
+    return tls_read(ud, buf, cap);
 }
 
 static void tls_close(void *ud)
@@ -189,9 +202,9 @@ static void show_stats(ag_Agent *A)
 {
     ag_Stats st;
     ag_stats(A, &st);
-    printf("requests %d | messages %d (%lu bytes) | context %ld tokens | input %ld, cache read %ld, cache write %ld, output %ld | "
+    printf("requests %d on %d connections | messages %d (%lu bytes) | context %ld tokens | input %ld, cache read %ld, cache write %ld, output %ld | "
            "$%.4f | thinking blocks dropped %d\n",
-           st.requests, st.messages, (unsigned long)st.context_bytes, (long)st.context_tokens, (long)st.in_tokens,
+           st.requests, st.connections, st.messages, (unsigned long)st.context_bytes, (long)st.context_tokens, (long)st.in_tokens,
            (long)st.cache_read_tokens, (long)st.cache_write_tokens, (long)st.out_tokens, (double)st.spent_nusd / 1e9, st.thinking_dropped);
 }
 
@@ -266,6 +279,8 @@ int main(int argc, char **argv)
     c.transport.write = tls_write;
     c.transport.read = tls_read;
     c.transport.close = tls_close;
+    c.transport.read_ms = tls_read_ms;
+    c.keep_alive = 1;
     c.event = on_event;
     c.now_ms = now_ms;
     c.sleep_ms = sleep_ms;

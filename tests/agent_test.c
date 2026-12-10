@@ -1232,6 +1232,309 @@ static void test_provider(void)
     }
 }
 
+/* ---- Responses that are not correct HTTP, and correct ones in a form that is not usual ---- */
+static void test_parsing(void)
+{
+    static const char body[] = SSE_TEXT("zz", 10, 2);
+    static const char open_block[] =
+        EV("message_start", "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}")
+        EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+        EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"open\"}}")
+        EV("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}")
+        EV("message_stop", "{\"type\":\"message_stop\"}");
+    static const struct {
+        const char *head, *want;        /* want: text that must be in the events */
+    } bad[] = {
+        {"HTTP/1.1 2/: OK\r\n\r\n", "malformed HTTP response"},
+        {"HTTP/1.1 200OK\r\n\r\n", "malformed HTTP response"},
+        {"HTTP/1.x 200 OK\r\n\r\n", "malformed HTTP response"},
+        {"HTTP/1.1 100 Continue\r\n\r\n", "malformed HTTP response"},
+        {"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n", "malformed HTTP response"},
+        {"HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\n", "malformed HTTP response"},
+        {"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\n", "malformed HTTP response"},
+        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\n", "malformed HTTP response"},
+        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r0\r\nX\r\n0\r\n\r\n", "malformed chunked encoding"},
+        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000005\r\n", "malformed chunked encoding"},
+        {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffff\r\n", "malformed chunked encoding"},
+    };
+    ag_Config c;
+    ag_Agent *A;
+    char *resp = malloc(sizeof body + 16384), *p;
+    size_t i;
+
+    memset(&c, 0, sizeof c);
+    c.transport.open = t_open;
+    c.transport.write = t_write;
+    c.transport.read = t_read;
+    c.transport.close = t_close;
+    c.event = on_event;
+    c.now_ms = t_now;
+    c.sleep_ms = t_sleep;
+    c.api_key = "sk-test-KEY";
+    A = ag_open(&c);
+    CHECK(A != NULL && resp != NULL);
+    if (!A || !resp)
+        return;
+    for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        net_reset(i % 2 ? 4096 : 3);
+        net_add(bad[i].head);
+        CHECK(ag_turn(A, "x", 1) < 0);
+        if (!strstr(events, bad[i].want)) {
+            failures++;
+            printf("FAIL: response %d was not refused as \"%s\": %s\n", (int)i, bad[i].want, events);
+        }
+        checks++;
+    }
+    /* a chunk extension and trailer lines without end */
+    p = resp + sprintf(resp, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;");
+    memset(p, 'x', 9000);
+    p[9000] = 0;
+    net_reset(4096);
+    net_add(resp);
+    CHECK(ag_turn(A, "x", 1) < 0 && strstr(events, "malformed chunked encoding") != NULL);
+    p = resp + sprintf(resp, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n");
+    for (i = 0; i < 1000; i++)
+        p += sprintf(p, "X-T: abcdef\r\n");
+    net_reset(4096);
+    net_add(resp);
+    CHECK(ag_turn(A, "x", 1) < 0 && strstr(events, "malformed chunked encoding") != NULL);
+
+    /* Correct, but not in the usual form: zeros before the chunk size, an extension, a tab after a header value */
+    sprintf(resp, "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip,\tchunked\t\r\n\r\n%08lx;ext=1\r\n%s\r\n0\r\nX-T: 1\r\n\r\n",
+            (unsigned long)strlen(body), body);
+    net_reset(5);
+    net_add(resp);
+    CHECK(ag_turn(A, "x", 1) == 0 && strstr(events, "<TEXT:zz>") != NULL);
+    /* The stream ends with no line end after the last event */
+    sprintf(resp, "HTTP/1.1 200 OK\r\n\r\n%s", body);
+    resp[strlen(resp) - 2] = 0;
+    net_reset(4096);
+    net_add(resp);
+    CHECK(ag_turn(A, "x", 1) == 0 && strstr(events, "<TEXT:zz>") != NULL && net.opens == 1);
+    /* The message ends, and the text block got no stop event: the text is kept */
+    sprintf(resp, "HTTP/1.1 200 OK\r\n\r\n%s", open_block);
+    net_reset(4096);
+    net_add(resp);
+    CHECK(ag_turn(A, "x", 1) == 0 && strstr(events, "<TEXT:open><TEXT_END:>") != NULL);
+    /* White space before the input object of a script call is correct JSON: the script runs */
+    {
+        char *r1 = chunked(SSE_RUN("\" \\n {\\\"code\\\": \\\"return 7\\\"}\"", 30), 80);
+        char *t1 = chunked(SSE_TEXT("end", 10, 2), 80);
+        net_reset(4096);
+        net_add(r1);
+        net_add(t1);
+        CHECK(ag_turn(A, "x", 1) == 0 && strstr(events, "<RESULT:=> 7>") != NULL);
+        {       /* the text of the block without a stop event is in the conversation that this request sent */
+            size_t ml;
+            const char *m = messages_of(0, &ml);
+            CHECK(m != NULL && strstr(m, "\"text\":\"open\"") != NULL);
+        }
+        free(r1), free(t1);
+    }
+    ag_close(A);
+    free(resp);
+}
+
+/* ---- A connection that stays open between requests (ag_Config.keep_alive) ---- */
+static struct {
+    const char *responses[MAX_REQ];
+    int nresp, idx;
+    const char *cur;            /* the response in progress on this connection */
+    size_t len, pos, step;
+    int up, served;             /* served: this connection carried a complete request before */
+    int opens, closes, requests;
+    int stale;                  /* the server closes the connection while nobody uses it: the next request gets no answer */
+    int fail_write;             /* the next write on a connection that was used before fails */
+    int fail_read;              /* the next read fails (the platform ended it, or the network broke) */
+    int keep_header;            /* requests that asked for keep-alive */
+    int dead;
+} ka;
+static void ka_reset(size_t step)
+{
+    memset(&ka, 0, sizeof ka);
+    ka.step = step;
+    events[0] = 0;
+}
+static int ka_open(void *ud, const char *host, int port)
+{
+    (void)ud, (void)host, (void)port;
+    ka.opens++;
+    ka.up = 1;
+    ka.served = ka.dead = 0;
+    ka.cur = NULL;
+    return 0;
+}
+static int ka_write(void *ud, const void *data, size_t len)
+{
+    (void)ud;
+    if (!ka.up)
+        return -1;
+    if (ka.served && ka.fail_write) {
+        ka.fail_write = 0;
+        return -1;
+    }
+    if (len >= 5 && memcmp(data, "POST ", 5) == 0) {       /* a new request starts */
+        ka.requests++;
+        if (len > 30 && strstr((const char *)data, "Connection: keep-alive\r\n"))    /* the header is in the first block */
+            ka.keep_header++;
+        if (ka.served && ka.stale) {
+            ka.stale = 0;
+            ka.dead = 1;        /* the server is not there any more: the bytes go nowhere */
+        } else if (ka.idx < ka.nresp) {
+            ka.cur = ka.responses[ka.idx++];
+            ka.len = strlen(ka.cur);
+            ka.pos = 0;
+        } else {
+            ka.dead = 1;
+        }
+    }
+    return 0;
+}
+static int ka_take(void *buf, size_t cap)
+{
+    size_t n = ka.len - ka.pos;
+    if (n > cap)
+        n = cap;
+    if (n > ka.step)
+        n = ka.step;
+    memcpy(buf, ka.cur + ka.pos, n);
+    ka.pos += n;
+    if (ka.pos == ka.len)
+        ka.served = 1;
+    return (int)n;
+}
+static int ka_read(void *ud, void *buf, size_t cap)
+{
+    (void)ud;
+    if (ka.fail_read) {
+        ka.fail_read = 0;
+        return -1;
+    }
+    if (!ka.up || ka.dead)
+        return 0;
+    if (!ka.cur || ka.pos == ka.len)
+        return -1;              /* a real connection waits here without end: the harness must not read now */
+    return ka_take(buf, cap);
+}
+static int ka_read_ms(void *ud, void *buf, size_t cap, int ms)
+{
+    (void)ud, (void)ms;
+    if (!ka.up || ka.dead)
+        return 0;
+    if (!ka.cur || ka.pos == ka.len)
+        return -2;
+    return ka_take(buf, cap);
+}
+static void ka_close(void *ud)
+{
+    (void)ud;
+    if (ka.up)
+        ka.closes++;
+    ka.up = 0;
+    ka.cur = NULL;
+}
+static int ka_poll_now;
+static int ka_poll(void *ud)
+{
+    (void)ud;
+    return ka_poll_now;
+}
+
+static void test_keep_alive(void)
+{
+    static const char overloaded[] = "HTTP/1.1 529 Overloaded\r\nContent-Type: application/json\r\nretry-after: 1\r\nContent-Length: 75\r\n\r\n"
+                                     "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}";
+    ag_Config c;
+    ag_Agent *A;
+    ag_Stats st;
+    char *r1 = chunked(SSE_RUN("\"{\\\"code\\\": \\\"return 7\\\"}\"", 30), 80);
+    char *t1 = chunked(SSE_TEXT("one", 10, 2), 80), *t2 = chunked(SSE_TEXT("two", 10, 2), 80);
+    char *closing = malloc(strlen(t1) + 64);
+    int with_ms;
+    size_t step;
+
+    sprintf(closing, "HTTP/1.1 200 OK\r\nConnection: close\r\n%s", t1 + strlen("HTTP/1.1 200 OK\r\n"));
+    memset(&c, 0, sizeof c);
+    c.transport.open = ka_open;
+    c.transport.write = ka_write;
+    c.transport.read = ka_read;
+    c.transport.close = ka_close;
+    c.event = on_event;
+    c.now_ms = t_now;
+    c.sleep_ms = t_sleep;
+    c.api_key = "sk-test-KEY";
+    c.poll = ka_poll;
+    c.keep_alive = 1;
+
+    /* Three requests (a script call, its answer, a second turn) on one connection. With small reads, the bytes that
+     * end a response come after the last event: then the connection is kept only if the transport has read_ms. */
+    for (with_ms = 0; with_ms < 2; with_ms++) {
+        for (step = 7; step <= 4096; step += 4089) {
+            int one = with_ms || step == 4096;
+            c.transport.read_ms = with_ms ? ka_read_ms : NULL;
+            ka_reset(step);
+            ka.responses[0] = r1, ka.responses[1] = t1, ka.responses[2] = t2;
+            ka.nresp = 3;
+            A = ag_open(&c);
+            CHECK(A != NULL);
+            CHECK(ag_turn(A, "go", 2) == 0 && strstr(events, "<RESULT:=> 7>") != NULL && strstr(events, "<TEXT:one>") != NULL);
+            CHECK(ag_turn(A, "more", 4) == 0 && strstr(events, "<TEXT:two>") != NULL);
+            ag_stats(A, &st);
+            CHECK(ka.requests == 3 && ka.keep_header == 3 && st.requests == 3);
+            CHECK(ka.opens == (one ? 1 : 3) && st.connections == ka.opens && ka.closes == ka.opens - (one ? 1 : 0));
+            CHECK(strstr(events, "retrying") == NULL);
+            ag_close(A);
+            CHECK(ka.closes == ka.opens && !ka.up);
+        }
+    }
+    c.transport.read_ms = ka_read_ms;
+
+    /* The server closed the connection while nobody used it: the request goes again on a new connection, with no
+     * wait and no message. The same when the write fails. */
+    ka_reset(4096);
+    ka.responses[0] = t1, ka.responses[1] = t2, ka.responses[2] = t1;
+    ka.nresp = 3;
+    A = ag_open(&c);
+    CHECK(ag_turn(A, "a", 1) == 0 && ka.opens == 1);
+    ka.stale = 1;
+    net.slept_ms = 0;
+    CHECK(ag_turn(A, "b", 1) == 0 && strstr(events, "<TEXT:two>") != NULL);
+    CHECK(ka.opens == 2 && ka.closes == 1 && ka.requests == 3 && net.slept_ms == 0 && strstr(events, "retrying") == NULL);
+    ka.fail_write = 1;
+    CHECK(ag_turn(A, "c", 1) == 0 && ka.opens == 3 && ka.closes == 2 && net.slept_ms == 0);
+    ag_stats(A, &st);
+    CHECK(st.requests == 3 && st.connections == 3);
+    /* A connection that was idle for a long time is not used again */
+    net.clock += 31000;
+    ka.responses[ka.nresp++] = t2;
+    CHECK(ag_turn(A, "late", 4) == 0 && ka.opens == 4 && ka.closes == 3 && ka.up);
+    ka.opens--, ka.closes--;        /* the checks below count from the state before this request */
+    /* The user interrupts while a request waits on a connection that was used before: no new connection */
+    ka.fail_read = 1;
+    ka_poll_now = 1;
+    events[0] = 0;
+    CHECK(ag_turn(A, "d", 1) < 0 && strstr(events, "<ERROR:interrupted>") != NULL);
+    ka_poll_now = 0;
+    CHECK(ka.opens == 3 && ka.closes == 3 && !ka.up);
+    ag_close(A);
+
+    /* Not kept: the server says "Connection: close"; an error status; a response that is cut off */
+    ka_reset(4096);
+    ka.responses[0] = closing, ka.responses[1] = overloaded, ka.responses[2] = t2;
+    ka.nresp = 3;
+    A = ag_open(&c);
+    CHECK(ag_turn(A, "a", 1) == 0 && ka.opens == 1 && ka.closes == 1);
+    CHECK(ag_turn(A, "b", 1) == 0 && strstr(events, "<TEXT:two>") != NULL);       /* 529, a wait, then the answer */
+    CHECK(ka.opens == 3 && ka.closes == 2 && ka.up && strstr(events, "retrying") != NULL);
+    ag_disconnect(A);
+    CHECK(ka.closes == 3 && !ka.up);
+    ag_disconnect(A);
+    CHECK(ka.closes == 3);
+    ag_close(A);
+    CHECK(ka.closes == 3);
+    free(r1), free(t1), free(t2), free(closing);
+}
+
 /* ---- Not enough memory when the harness starts: ag_open gives NULL or a complete agent, and it does not stop the
  * program (the functions of scripts are registered outside a protected call). ---- */
 static struct {
@@ -1324,6 +1627,87 @@ static void test_open_alloc(void)
     CHECK(opened > 0 && refused > 2 * 20);
 }
 
+/* Not enough memory during a turn (a request, a script of the model, the next request): the turn ends with an error or
+ * normally, nothing is written out of bounds (the checked build finds that), and all memory is free at the end. After
+ * one failed allocation, the next turn must operate. */
+static void test_turn_alloc(void)
+{
+    ag_Config c;
+    ag_Agent *A;
+    char *r1 = chunked(SSE_RUN("\"{\\\"code\\\": \\\"local t = {} for i = 1, 50 do t[i] = 'v' .. i end print(#t) return plat.one()\\\"}\"", 30), 80);
+    char *t1 = chunked(SSE_TEXT("one", 10, 2), 80);
+    size_t base, total, k;
+    int mode, good = 0, bad = 0;
+
+    memset(&c, 0, sizeof c);
+    c.transport.open = t_open;
+    c.transport.write = t_write;
+    c.transport.read = t_read;
+    c.transport.close = t_close;
+    c.now_ms = t_now;
+    c.sleep_ms = t_sleep;
+    c.api_key = "sk-test-KEY";
+    c.alloc = a_alloc;
+    c.setup_script = a_setup;
+    memset(&am, 0, sizeof am);
+    A = ag_open(&c);
+    CHECK(A != NULL);
+    if (!A)
+        return;
+    base = am.count;
+    net_reset(4096);
+    net_add(r1);
+    net_add(t1);
+    CHECK(ag_turn(A, "go", 2) == 0);
+    total = am.count - base;
+    ag_close(A);
+    CHECK(am.outstanding == 0 && total > 20);
+    for (mode = 0; mode < 2; mode++) {      /* 0: all fail from the k-th on; 1: only the k-th fails */
+        for (k = 1; k <= total + 1; k++) {
+            int rc;
+            memset(&am, 0, sizeof am);
+            A = ag_open(&c);
+            if (!A) {
+                failures++;
+                printf("FAIL: ag_open failed with no failed allocation\n");
+                return;
+            }
+            am.fail_at = am.count + k;
+            am.once = mode;
+            net_reset(4096);
+            net_add(r1);
+            net_add(t1);
+            net_add(r1);        /* for the new tries after an error */
+            net_add(t1);
+            rc = ag_turn(A, "go", 2);
+            if (rc == 0)
+                good++;
+            else
+                bad++;
+            if (mode == 1) {    /* memory is available again: a new turn operates */
+                am.fail_at = 0;
+                net_reset(4096);
+                net_add(t1);
+                net_add(t1);
+                if (ag_turn(A, "again", 5) != 0) {
+                    failures++;
+                    printf("FAIL: no turn after one failed allocation (k=%zu): %s\n", k, events);
+                }
+            }
+            ag_close(A);
+            if (am.outstanding != 0) {
+                failures++;
+                printf("FAIL: a turn with a failed allocation at %zu (mode %d): %zu bytes not freed\n", k, mode, am.outstanding);
+                return;
+            }
+            checks++;
+        }
+    }
+    CHECK(bad > 0);
+    printf("turn alloc failures: %zu allocation points x 2 modes (%d turns completed, %d ended with an error)\n", total + 1, good, bad);
+    free(r1), free(t1);
+}
+
 int main(void)
 {
     static const size_t steps[] = {1, 3, 7, 64, 4096};
@@ -1339,7 +1723,10 @@ int main(void)
     test_tasks();
     test_user_control();
     test_provider();
+    test_parsing();
+    test_keep_alive();
     test_open_alloc();
+    test_turn_alloc();
     net_reset(1);
     if (failures)
         printf("agent FAILED %d/%d\n", checks - failures, checks);

@@ -63,6 +63,7 @@ static volatile uint16_t s_mtu = 23, s_itvl;
 static volatile int s_pair_fail;
 static volatile int s_last_reason;     /* why the last connection ended (code of the Bluetooth stack), for /ble */
 static volatile unsigned s_lost;        /* output bytes that were dropped */
+static portMUX_TYPE s_lost_mux = portMUX_INITIALIZER_UNLOCKED;     /* the writer and the sender task change s_lost and s_stalled */
 static volatile bool s_stalled;         /* the link did not take data for a long time: drop instead of waiting */
 static uint8_t s_own_addr_type;
 static char s_name[20], s_short[12];
@@ -152,15 +153,19 @@ void ble_write(const char *p, size_t n)
     if (!ble_ready() || n == 0)
         return;
     if (s_stalled) {
+        taskENTER_CRITICAL(&s_lost_mux);
         s_lost += (unsigned)n;
+        taskEXIT_CRITICAL(&s_lost_mux);
         return;
     }
     while (n && ble_ready()) {      /* in pieces: one large write would wait until all of it fits */
         size_t piece = n > 512 ? 512 : n;
         k = xStreamBufferSend(s_tx, p, piece, pdMS_TO_TICKS(2000));
         if (k < piece) {    /* 16 KB wait already and nothing moved for 2 seconds */
+            taskENTER_CRITICAL(&s_lost_mux);
             s_lost += (unsigned)(n - k);
             s_stalled = true;
+            taskEXIT_CRITICAL(&s_lost_mux);
             return;
         }
         p += k;
@@ -208,36 +213,47 @@ static void tx_task(void *arg)
             int k = snprintf(line, sizeof line, "\r\n[lain] bluetooth: %u bytes of output were lost\r\n", s_lost);
             if (ble_ready())
                 notify((const uint8_t *)line, (size_t)k);
+            taskENTER_CRITICAL(&s_lost_mux);
             s_lost = 0;
             s_stalled = false;
+            taskEXIT_CRITICAL(&s_lost_mux);
         }
     }
 }
 
 /* ---- Connection ---- */
-static void auth_timeout(void *arg)
+/* The three timers below run in the esp_timer task, and the timers of the Bluetooth host run there too. A function of
+ * the host can wait for the controller. Thus a timer only puts an event into the queue of the host task, and the
+ * work is done there. */
+static struct ble_npl_event s_ev_auth, s_ev_sec, s_ev_itvl;
+static void to_host(void *arg)
+{
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), arg);
+}
+
+static void auth_timeout(struct ble_npl_event *ev)
 {
     uint16_t c = s_conn;
-    (void)arg;
+    (void)ev;
     if (c != BLE_HS_CONN_HANDLE_NONE && !s_secure)
         ble_gap_terminate(c, BLE_ERR_AUTH_FAIL);
 }
 
 /* A telephone does not always start the encryption by itself. Ask for it. */
-static void ask_security(void *arg)
+static void ask_security(struct ble_npl_event *ev)
 {
     uint16_t c = s_conn;
-    (void)arg;
+    (void)ev;
     if (c != BLE_HS_CONN_HANDLE_NONE && !s_secure && !s_pairing)
         ble_gap_security_initiate(c);
 }
 
 /* The other side decides the connection interval, and a request for a slower one is often refused or forgotten
  * after a reconnect. So this runs every second and asks again while the interval is too fast. */
-static void itvl_keeper(void *arg)
+static void itvl_keeper(struct ble_npl_event *ev)
 {
     struct ble_gap_upd_params p = {.itvl_min = ITVL_SLOW_MIN, .itvl_max = ITVL_SLOW_MAX, .latency = 0, .supervision_timeout = 400};
-    (void)arg;
+    (void)ev;
     if (s_conn == BLE_HS_CONN_HANDLE_NONE || !s_secure || s_itvl >= ITVL_TOO_FAST)
         return;
     ble_gap_update_params(s_conn, &p);
@@ -433,9 +449,9 @@ static StreamBufferHandle_t stream(size_t cap)
 
 void ble_init(void)
 {
-    const esp_timer_create_args_t ta = {.callback = auth_timeout, .name = "ble_auth"};
-    const esp_timer_create_args_t sa = {.callback = ask_security, .name = "ble_sec"};
-    const esp_timer_create_args_t ka = {.callback = itvl_keeper, .name = "ble_itvl"};
+    const esp_timer_create_args_t ta = {.callback = to_host, .arg = &s_ev_auth, .name = "ble_auth"};
+    const esp_timer_create_args_t sa = {.callback = to_host, .arg = &s_ev_sec, .name = "ble_sec"};
+    const esp_timer_create_args_t ka = {.callback = to_host, .arg = &s_ev_itvl, .name = "ble_itvl"};
     uint8_t mac[6];
     s_events = xQueueCreate(6, 96);
     s_tx = stream(TX_CAP);
@@ -444,6 +460,9 @@ void ble_init(void)
         event("bluetooth: cannot start (out of memory)");
         return;
     }
+    ble_npl_event_init(&s_ev_auth, auth_timeout, NULL);
+    ble_npl_event_init(&s_ev_sec, ask_security, NULL);
+    ble_npl_event_init(&s_ev_itvl, itvl_keeper, NULL);
     esp_timer_create(&ta, &s_auth_timer);
     esp_timer_create(&sa, &s_sec_timer);
     esp_timer_create(&ka, &s_itvl_timer);

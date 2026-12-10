@@ -64,6 +64,8 @@ static RTC_NOINIT_ATTR struct {
 #define MEMORY_PREFIX "memory/"
 #define MEMORY_INDEX "memory/index.md"
 #define INDEX_SHOW 2048             /* most bytes of the index that go into the system prompt */
+#define BOARD_FILE "board.md"       /* facts about the board from its owner; it goes into the system prompt too */
+#define BOARD_SHOW 2048
 
 static bool s_mounted, s_safe;
 static const char *s_safe_why = "";
@@ -512,14 +514,44 @@ static const char MEMORY_TEXT[] =
     "free memory), and the course of the conversation. An entry can be out of date. When it is cheap to check an "
     "entry against the hardware, do it, and correct or delete an entry that is wrong.\n\n";
 
-/* ag_Config.session_text: the rules of the memory and the index as it is now */
+/* Copies the first `limit` bytes of a file to buf + n and returns the new n. A file that is longer is cut after its
+ * last complete line, and a [harness] line tells the model. */
+static size_t show_file(char *buf, size_t cap, size_t n, FILE *f, size_t size, size_t limit, const char *what)
+{
+    size_t got = fread(buf + n, 1, limit, f);
+    if (size > got) {
+        size_t k = got;
+        while (k > 0 && buf[n + k - 1] != '\n')
+            k--;
+        if (k > 0)
+            got = k;
+        n += got;
+        n += (size_t)snprintf(buf + n, cap - n, "%s[harness] %s has %u bytes. Only the first %u are shown here. Make it shorter.",
+                              got && buf[n - 1] == '\n' ? "" : "\n", what, (unsigned)size, (unsigned)got);
+    } else {
+        n += got;
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' '))
+            n--;
+        if (got == 0)
+            n += (size_t)snprintf(buf + n, cap - n, "(the file is empty)");
+    }
+    return n;
+}
+
+static const char BOARD_TEXT[] =
+    "\n\nBoard profile. The file " BOARD_FILE " in flash has the facts about this board that its owner gives: which "
+    "device is on which pin, and what must not be done. Where it disagrees with the description of the board above "
+    "or with your memory, the file is correct. It is the file of the owner: change it only when the person tells "
+    "you to. /wipe does not delete it. ";
+
+/* ag_Config.session_text: the rules of the memory, the index as it is now, and the board profile of the owner */
 size_t store_session_text(void *ud, char *buf, size_t cap)
 {
-    size_t n = 0, got = 0;
+    size_t n = 0;
     struct stat st;
     FILE *f;
     (void)ud;
-    if (cap < sizeof MEMORY_TEXT + INDEX_SHOW + 400)
+    if (cap < sizeof MEMORY_TEXT + INDEX_SHOW + sizeof BOARD_TEXT + BOARD_SHOW + 800)
         return 0;
     if (!s_mounted)
         return (size_t)snprintf(buf, cap, "The file system is not available at this start. Thus nothing can be stored in flash, "
@@ -529,26 +561,20 @@ size_t store_session_text(void *ud, char *buf, size_t cap)
     f = stat(MOUNT "/" MEMORY_INDEX, &st) == 0 ? fopen(MOUNT "/" MEMORY_INDEX, "rb") : NULL;
     if (!f) {
         n += (size_t)snprintf(buf + n, cap - n, "memory/index.md does not exist: nothing is recorded yet.");
-        return n;
-    }
-    n += (size_t)snprintf(buf + n, cap - n, "memory/index.md at the start of this conversation:\n");
-    got = fread(buf + n, 1, INDEX_SHOW, f);
-    fclose(f);
-    if ((size_t)st.st_size > got) {         /* too long: show complete lines only, and say so */
-        size_t k = got;
-        while (k > 0 && buf[n + k - 1] != '\n')
-            k--;
-        if (k > 0)
-            got = k;
-        n += got;
-        n += (size_t)snprintf(buf + n, cap - n, "%s[harness] The index has %u bytes. Only the first %u are shown here. Make it shorter.",
-                              got && buf[n - 1] == '\n' ? "" : "\n", (unsigned)st.st_size, (unsigned)got);
     } else {
-        n += got;
-        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' '))
-            n--;
-        if (got == 0)
-            n += (size_t)snprintf(buf + n, cap - n, "(the file is empty)");
+        n += (size_t)snprintf(buf + n, cap - n, "memory/index.md at the start of this conversation:\n");
+        n = show_file(buf, cap, n, f, (size_t)st.st_size, INDEX_SHOW, "The index");
+        fclose(f);
+    }
+    memcpy(buf + n, BOARD_TEXT, sizeof BOARD_TEXT - 1);
+    n += sizeof BOARD_TEXT - 1;
+    f = stat(MOUNT "/" BOARD_FILE, &st) == 0 ? fopen(MOUNT "/" BOARD_FILE, "rb") : NULL;
+    if (!f) {
+        n += (size_t)snprintf(buf + n, cap - n, BOARD_FILE " does not exist.");
+    } else {
+        n += (size_t)snprintf(buf + n, cap - n, BOARD_FILE " at the start of this conversation:\n");
+        n = show_file(buf, cap, n, f, (size_t)st.st_size, BOARD_SHOW, BOARD_FILE);
+        fclose(f);
     }
     return n;
 }

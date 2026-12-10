@@ -132,4 +132,20 @@ has(msg, "ln:2:")
 ok, msg = pcall(load("\n\n\nerror('four')", "ln"))
 has(msg, "ln:4: four")
 
+-- Many different constants in one function: the compiler looks for an equal constant only in the newest ones.
+-- The values must be correct when a constant comes again after many others, and the compile time must not grow
+-- with the square of the number (20000 constants took seconds before, in one instruction of load).
+do
+  local parts = {"local a = 0.5\nlocal t = {"}
+  for i = 1, 20000 do parts[#parts + 1] = (i + 0.25) .. "," end
+  parts[#parts + 1] = "}\nlocal b = 0.5\nreturn t, a + b + t[1] + 1.25, 'k' .. #t"
+  local t, sum, name = load(table.concat(parts))()
+  eq(#t, 20000)
+  eq(t[1], 1.25)
+  eq(t[777], 777.25)
+  eq(t[20000], 20000.25)
+  eq(sum, 3.5)
+  eq(name, "k20000")
+end
+
 print("syntax ok", n)
