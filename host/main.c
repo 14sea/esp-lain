@@ -16,8 +16,8 @@ int main(int argc, char **argv)
     long long budget = 0;
     int stress = 0, i, st;
     FILE *f;
-    char *src;
-    long size;
+    char *src = NULL;
+    size_t size = 0, cap = 0;
 
     memset(&cfg, 0, sizeof cfg);
     for (i = 1; i < argc; i++) {
@@ -39,12 +39,30 @@ int main(int argc, char **argv)
         perror(path);
         return 2;
     }
-    fseek(f, 0, SEEK_END);
-    size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    src = malloc((size_t)size + 1);
-    if (!src || fread(src, 1, (size_t)size, f) != (size_t)size) {
+    /* Read in pieces: the file can be a pipe, which has no size and no position. */
+    for (;;) {
+        size_t n;
+        if (size + 4096 + 1 > cap) {
+            size_t ncap = cap ? cap * 2 : 16384;
+            char *q = ncap > cap ? realloc(src, ncap) : NULL;
+            if (!q) {
+                fprintf(stderr, "%s: out of memory\n", path);
+                free(src);
+                fclose(f);
+                return 2;
+            }
+            src = q;
+            cap = ncap;
+        }
+        n = fread(src + size, 1, 4096, f);
+        size += n;
+        if (n < 4096)
+            break;
+    }
+    if (ferror(f)) {
         fprintf(stderr, "%s: read error\n", path);
+        free(src);
+        fclose(f);
         return 2;
     }
     fclose(f);
@@ -52,6 +70,7 @@ int main(int argc, char **argv)
     S = sal_open(&cfg);
     if (!S) {
         fprintf(stderr, "sal: cannot create state\n");
+        free(src);
         return 2;
     }
     if (budget)
@@ -60,7 +79,7 @@ int main(int argc, char **argv)
         sal_gcstress(S, 1);
     {
         const char *name = strrchr(path, '/');
-        st = sal_dostring(S, src, (size_t)size, name ? name + 1 : path);
+        st = sal_dostring(S, src, size, name ? name + 1 : path);
     }
     if (st != SAL_OK) {
         const char *msg = sal_tolstring(S, -1, NULL);

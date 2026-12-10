@@ -47,7 +47,7 @@
 
 void ble_store_config_init(void);
 
-#define VERSION "0.2"
+#define VERSION "0.3"
 #define LINE_MAX_LEN 4200       /* the esp-lain firmware takes lines of up to 4095 bytes */
 #define NAME_PREFIX "lain-"
 
@@ -221,6 +221,21 @@ static bool is_lain_board(const struct ble_gap_disc_desc *d)
     return false;
 }
 
+/* When this bridge has keys, it connects only to the board that the keys are for. Without this, a second esp-lain
+ * board in range can be seen first: the bridge then starts a new pairing with it, the pairing fails, and that
+ * board counts a failed pairing. A bridge without keys takes the first esp-lain board that it sees. */
+static bool is_wanted(const ble_addr_t *a)
+{
+    ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+    int n = 0, i;
+    if (ble_store_util_bonded_peers(peers, &n, MYNEWT_VAL(BLE_STORE_MAX_BONDS)) != 0 || n == 0)
+        return true;
+    for (i = 0; i < n; i++)
+        if (ble_addr_cmp(&peers[i], a) == 0)
+            return true;
+    return false;
+}
+
 static void connect_to(const struct ble_gap_disc_desc *d)
 {
     const uint8_t *a = d->addr.val;
@@ -237,7 +252,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
     (void)arg;
     switch (ev->type) {
     case BLE_GAP_EVENT_DISC:
-        if (is_lain_board(&ev->disc))
+        if (is_lain_board(&ev->disc) && is_wanted(&ev->disc.addr))
             connect_to(&ev->disc);
         return 0;
 

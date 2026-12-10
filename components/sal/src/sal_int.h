@@ -183,6 +183,7 @@ struct sal_State {
     struct sal_jmp *jmp;
     Value errval;
     int fatal;                  /* the error being thrown now cannot be caught by pcall */
+    int reg_failed;             /* a sal_register call outside a protected call had not enough memory */
     int nmulti;                 /* number of values actually pushed by the last "all results" call or ... */
     int ccalls;
     Lex *lex;                   /* lexer state during compilation (must be freed on error) */
@@ -258,6 +259,9 @@ extern const Value salx_nil;
 
 /* sal_core.c */
 void *salx_realloc(sal_State *S, void *p, size_t os, size_t ns);
+/* The bytes of n elements of `size` bytes each. Reports "not enough memory" if the number does not fit in a size_t
+ * (on a 32-bit chip, a product can go around to a small number). */
+size_t salx_arraybytes(sal_State *S, size_t n, size_t size);
 SAL_NORETURN void salx_throw(sal_State *S);
 SAL_NORETURN void salx_memerror(sal_State *S);
 SAL_NORETURN void salx_fatal(sal_State *S, const char *msg);

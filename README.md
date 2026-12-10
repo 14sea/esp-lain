@@ -10,13 +10,13 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.9. Tested on two board types. |
+| Board firmware (`firmware/agent`) | Version 0.10. Tested on two board types. |
 | Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory and channels for DMA, facts about the chip, TCP, files. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
 | Memory of the model in flash, reset record | Complete. Tested on the board. |
 | Background tasks | Complete. Tested on the board. |
 | Conversation through Bluetooth LE | Complete. Tested with a second ESP32-S3 board as the bridge. Not tested with a telephone. |
-| Bridge firmware (`firmware/blebridge`) | Version 0.2. |
+| Bridge firmware (`firmware/blebridge`) | Version 0.3. |
 
 ## How the system operates
 
@@ -360,6 +360,8 @@ python tools/chat.py --ble --port <port of the bridge> "your message"
 
 With `--ble`, `tools/chat.py` waits for the link. For the first connection it asks for the pairing code. Read the code on the USB port of the esp-lain board (`[lain] bluetooth: pairing code ...`), or give it with `--passkey`. All other functions of `tools/chat.py` operate as on the USB port.
 
+A bridge that has pairing keys connects only to the board that the keys are for (since bridge 0.3). A bridge without keys connects to the first esp-lain board that it finds. Thus, when two esp-lain boards are in range, pair the bridge while only the correct board has power, or send `--unpair` and try again.
+
 If the link goes down during a turn, the board continues and the bridge connects again. `tools/chat.py` waits for the end of the turn. The output that the board sends while the link is down is lost.
 
 A line that starts with `@` is a command for the bridge. `tools/chat.py` uses these commands:
@@ -581,6 +583,17 @@ Control by the user while the board works (firmware 0.9):
 | A message while the model writes its last answer | Satisfactory. The message started the next turn 0.1 seconds after the answer ended. |
 | A message, then Ctrl-C, during a script of the model that sleeps for 60 seconds | Satisfactory. The script stopped in 0.2 seconds, and the message started the next turn. |
 
+`/stop` during a request, and the bridge with two boards in range (firmware 0.10, bridge 0.3, 2026-12-10):
+
+| Item | Result |
+|---|---|
+| A turn with the real API after the change of the network read and write functions | Satisfactory. 1 request, 2.2 seconds. |
+| `/stop` 2.5 seconds after a message, while the board waited for the reply of the model | Satisfactory. The turn ended 0.2 seconds after the command, with `error: interrupted`. |
+| `/stop` 0.3 seconds after a message, during the start of the connection | Satisfactory. The turn ended 2.2 seconds after the command, when the connection was open. |
+| Two esp-lain boards in range, and the bridge has keys for one of them. The two boards restarted 3 times. | Satisfactory. The bridge connected to its board each time. The other board counted no failed pairing. Before the change, we saw one time that the bridge connected to the other board, and the pairing failed. |
+
+We could not make a network that stalls, so the read that stalls has a host test only (`tests/agent_test.c`).
+
 Partition table, watchdog, DMA and facts about the chip (firmware 0.9):
 
 | Item | Result |
@@ -626,7 +639,7 @@ The DeepSeek cost is the estimate with the peak prices. The tasks are short and 
 - If the radio link is very slow, the firmware drops output after 2 seconds and reports the number of lost bytes.
 - If no program reads the USB port, the firmware drops the USB output and does not wait. When a program reads the port again, the first lines can be lost. `tools/chat.py` sends its first command again for this reason.
 - After a script stops at the memory limit, the global variables stay. If they use almost all the memory, the next scripts also stop. Send `/reboot` in that condition.
-- `/stop` does not stop a read from the network. If the network stalls during a request, `/stop` has an effect only after the read ends (a maximum of 180 seconds).
+- `/stop` does not stop the start of a connection to the API server. This start usually takes 1 to 2 seconds, and 20 seconds at most. After the start, `/stop` ends a read or a write that waits for the network within 1 second (since firmware 0.10; before, a read that stalled continued for a maximum of 180 seconds).
 - On the test board, a camera clock (XCLK) of 20 MHz into the OV2640 camera disturbs Wi-Fi: 10% to 50% of the packets were lost, and a request took 30 seconds or more. With 10 MHz, no packets were lost. The same signal on a pin that is not connected had no effect. Stop the clock when a script does not use the camera.
 
 We did not test these items:

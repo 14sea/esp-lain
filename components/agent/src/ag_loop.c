@@ -202,6 +202,8 @@ void ag_provider(const char *model, const char **host, const char **path)
 ag_Agent *ag_open(const ag_Config *cfg)
 {
     ag_Agent tmp, *A;
+    if (!cfg)
+        return NULL;
     memset(&tmp, 0, sizeof tmp);
     tmp.cfg = *cfg;
     A = ag_realloc(&tmp, NULL, 0, sizeof *A);
@@ -246,7 +248,8 @@ ag_Agent *ag_open(const ag_Config *cfg)
     agb_init(&A->tnote, A);
     agb_init(&A->out, A);
     agb_init(&A->tmp, A);
-    if (!A->cfg.api_key || !A->cfg.transport.open || !A->cfg.now_ms || !A->cfg.sleep_ms || !ident_ok(A->cfg.model) ||
+    if (!A->cfg.api_key || !A->cfg.transport.open || !A->cfg.transport.write || !A->cfg.transport.read ||
+        !A->cfg.transport.close || !A->cfg.now_ms || !A->cfg.sleep_ms || !ident_ok(A->cfg.model) ||
         !ident_ok(A->cfg.effort) || !host_ok(A->cfg.api_host) || !path_ok(A->cfg.api_path))
         goto fail;
     /* The system prompt is built later, by the first ag_turn: it lists the functions that ag_script_open registers */

@@ -115,6 +115,9 @@ void sal_getglobal(sal_State *S, const char *name);
 void sal_setglobal(sal_State *S, const char *name);                 /* the value is on the top, popped */
 /* libname == NULL: register as a global function; otherwise put it in the global table named libname (create the table if it does not exist) */
 void sal_register(sal_State *S, const char *libname, const sal_Reg *list);
+/* Not 0: a sal_register call outside a protected call had not enough memory, so some functions are missing.
+ * (In a protected call, sal_register raises the error as each other function does.) */
+int sal_register_failed(sal_State *S);
 
 /* ---- Errors (none of them return) ---- */
 void sal_error(sal_State *S, const char *fmt, ...);     /* normal error; the pcall of the script can catch it */

@@ -7,6 +7,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/task.h"
 #include "esp_crt_bundle.h"
 #include "esp_eap_client.h"
 #include "esp_event.h"
@@ -222,17 +223,24 @@ int net_scan(void (*fn)(void *ud, const char *ssid, int rssi, bool enterprise), 
 
 static esp_tls_t *s_tls;
 static int (*s_idle)(void);
+static int (*s_stop)(void);
 #define READ_TIMEOUT_US (180 * 1000000LL)
+#define WRITE_TIMEOUT_US (60 * 1000000LL)
 
 void net_set_idle(int (*fn)(void))
 {
     s_idle = fn;
 }
 
+void net_set_stop(int (*fn)(void))
+{
+    s_stop = fn;
+}
+
 static int tls_open(void *ud, const char *host, int port)
 {
     esp_tls_cfg_t cfg = {.crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 20000};
-    struct timeval tv = {.tv_sec = 180};
+    struct timeval tv = {.tv_sec = 180}, tvs = {.tv_sec = 5};
     int fd;
     if (!net_wait_up(15000)) {
         ESP_LOGW(TAG, "no network");
@@ -247,18 +255,27 @@ static int tls_open(void *ud, const char *host, int port)
         return -1;
     }
     /* the server sends a heartbeat while the model thinks for a long time; this timeout only guards against a connection that breaks silently */
-    if (esp_tls_get_conn_sockfd(s_tls, &fd) == ESP_OK)
+    if (esp_tls_get_conn_sockfd(s_tls, &fd) == ESP_OK) {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        /* a write that cannot continue comes back after 5 seconds, so that tls_write can look at the stop request */
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tvs, sizeof tvs);
+    }
     return 0;
 }
 
 static int tls_write(void *ud, const void *data, size_t len)
 {
     const char *p = data;
+    int64_t give_up = esp_timer_get_time() + WRITE_TIMEOUT_US;
     while (len) {
         int n = esp_tls_conn_write(s_tls, p, len);
-        if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE)
+        if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE) {
+            /* the other side does not take data: stop when the user wants to, or after a long time */
+            if ((s_stop && s_stop()) || esp_timer_get_time() > give_up)
+                return -1;
+            vTaskDelay(1);
             continue;
+        }
         if (n <= 0)
             return -1;
         p += n;
@@ -269,7 +286,8 @@ static int tls_write(void *ud, const void *data, size_t len)
 
 /* Waits for data in short steps and calls the idle function between them: the background tasks of scripts run
  * while the model thinks. The server sends a heartbeat during a long wait; the timeout only guards against a
- * connection that breaks silently. */
+ * connection that breaks silently. A stop request of the user ends the wait: the harness sees a failed read,
+ * asks its poll function and reports "interrupted". */
 static int tls_read(void *ud, void *buf, size_t cap)
 {
     int64_t give_up = esp_timer_get_time() + READ_TIMEOUT_US;
@@ -287,14 +305,17 @@ static int tls_read(void *ud, void *buf, size_t cap)
             FD_ZERO(&r);
             FD_SET(fd, &r);
             if (select(fd + 1, &r, NULL, NULL, &tv) == 0) {
-                if (esp_timer_get_time() > give_up)
+                if (esp_timer_get_time() > give_up || (s_stop && s_stop()))
                     return -1;
                 continue;
             }
         }
         n = esp_tls_conn_read(s_tls, buf, cap);
-        if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE)
+        if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE) {
+            if (esp_timer_get_time() > give_up || (s_stop && s_stop()))
+                return -1;
             continue;
+        }
         return n < 0 ? -1 : n;
     }
 }

@@ -42,7 +42,8 @@ void *salx_realloc(sal_State *S, void *p, size_t os, size_t ns)
         }
         return NULL;
     }
-    if (ns > os && S->mem_limit && S->bytes + (ns - os) > S->mem_limit)
+    /* compared by subtraction: a sum of two large numbers can go around to a small one */
+    if (ns > os && S->mem_limit && (S->bytes > S->mem_limit || ns - os > S->mem_limit - S->bytes))
         salx_memerror(S);
     q = S->alloc(S->alloc_ud, p, os, ns);
     if (!q)
@@ -136,6 +137,13 @@ static Obj *newobj(sal_State *S, int type, size_t size)
     return o;
 }
 
+size_t salx_arraybytes(sal_State *S, size_t n, size_t size)
+{
+    if (n > (size_t)-1 / size)
+        salx_memerror(S);
+    return n * size;
+}
+
 /* ---- Strings ---- */
 
 uint32_t salx_strhash(const char *s, size_t len)
@@ -191,7 +199,7 @@ void salx_bufinit(sal_State *S, Buf *b)
 char *salx_bufreserve(Buf *b, size_t n)
 {
     if (b->cap - b->len < n) {
-        size_t nc = b->cap * 2 + 1;
+        size_t nc = b->cap < 0x3fffff00u ? b->cap * 2 + 1 : 0x7fffff00u;
         Str *ns;
         if (n > 0x7fffff00u - b->len)
             salx_error(b->S, "string too long");
@@ -379,9 +387,12 @@ static void rehash(sal_State *S, Table *t)
     for (i = 0; i < t->ncap; i++)
         if (t->node[i].key.t != V_NIL && !isnil(&t->node[i].val))
             live++;
-    while (ncap < (live + 1) * 2)
+    while (ncap / 2 < live + 1) {
+        if (ncap > 0x40000000u)     /* the next size does not fit in 32 bits */
+            salx_memerror(S);
         ncap *= 2;
-    nn = salx_realloc(S, NULL, 0, (size_t)ncap * sizeof(Node));
+    }
+    nn = salx_realloc(S, NULL, 0, salx_arraybytes(S, ncap, sizeof(Node)));
     for (i = 0; i < ncap; i++) {
         setnil(&nn[i].key);
         setnil(&nn[i].val);
@@ -412,7 +423,7 @@ static void hset(sal_State *S, Table *t, const Value *k, const Value *v)
     }
     if (isnil(v))
         return;
-    if ((t->nused + 1) * 4 > t->ncap * 3)
+    if (t->nused >= t->ncap / 4 * 3)        /* more than 3/4 full with one more entry; ncap is 0 or a power of 2 from 4 */
         rehash(S, t);
     mask = t->ncap - 1;
     i = hashval(k) & mask;
@@ -427,7 +438,9 @@ static void arr_append(sal_State *S, Table *t, const Value *v)
 {
     if (t->alen == t->asize) {
         uint32_t nc = t->asize ? t->asize * 2 : 4;
-        t->arr = salx_realloc(S, t->arr, (size_t)t->asize * sizeof(Value), (size_t)nc * sizeof(Value));
+        if (nc <= t->asize)
+            salx_memerror(S);
+        t->arr = salx_realloc(S, t->arr, (size_t)t->asize * sizeof(Value), salx_arraybytes(S, nc, sizeof(Value)));
         t->asize = nc;
     }
     t->arr[t->alen++] = *v;
@@ -729,6 +742,8 @@ sal_State *sal_open(const sal_Config *cfg)
     if (c.max_frames <= 0)
         c.max_frames = 128;
 
+    if (c.mem_limit && c.mem_limit < sizeof *S)
+        return NULL;
     S = c.alloc(c.alloc_ud, NULL, 0, sizeof *S);
     if (!S)
         return NULL;
@@ -751,13 +766,13 @@ sal_State *sal_open(const sal_Config *cfg)
         sal_close(S);
         return NULL;
     }
-    S->stack = salx_realloc(S, NULL, 0, (size_t)c.stack_slots * sizeof(Value));
+    S->stack = salx_realloc(S, NULL, 0, salx_arraybytes(S, (size_t)c.stack_slots, sizeof(Value)));
     S->stack_size = c.stack_slots;
     S->sp = S->cbase = S->stack;
     S->stack_last = S->stack + c.stack_slots - SAL_STACK_MARGIN;
-    S->frames = salx_realloc(S, NULL, 0, (size_t)c.max_frames * sizeof(Frame));
+    S->frames = salx_realloc(S, NULL, 0, salx_arraybytes(S, (size_t)c.max_frames, sizeof(Frame)));
     S->max_frames = c.max_frames;
-    S->handlers = salx_realloc(S, NULL, 0, (size_t)c.max_frames * sizeof(Handler));
+    S->handlers = salx_realloc(S, NULL, 0, salx_arraybytes(S, (size_t)c.max_frames, sizeof(Handler)));
     S->max_handlers = c.max_frames;
     S->memerr = salx_newstr(S, "not enough memory", 17);
     S->globals = salx_newtable(S);

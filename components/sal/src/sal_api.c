@@ -8,7 +8,10 @@ static Value *idx2val(sal_State *S, int idx)
         Value *p = S->cbase + (idx - 1);
         return p < S->sp ? p : (Value *)&salx_nil;
     }
-    return S->sp + idx;
+    /* 0 and a negative index below the values of this function give nil, not memory of a different function */
+    if (idx < 0 && S->sp - S->cbase >= -(ptrdiff_t)idx)
+        return S->sp + idx;
+    return (Value *)&salx_nil;
 }
 
 static void push(sal_State *S, const Value *v)
@@ -33,13 +36,17 @@ void sal_settop(sal_State *S, int idx)
             setnil(S->sp++);
         S->sp = top;
     } else {
-        S->sp += idx + 1;
+        sal_pop(S, -(idx + 1));
     }
 }
 
+/* Never goes below the values of this function */
 void sal_pop(sal_State *S, int n)
 {
-    S->sp -= n;
+    if (n > S->sp - S->cbase)
+        n = (int)(S->sp - S->cbase);
+    if (n > 0)
+        S->sp -= n;
 }
 
 void sal_pushvalue(sal_State *S, int idx)
@@ -271,7 +278,7 @@ void sal_setglobal(sal_State *S, const char *name)
     S->sp -= 2;
 }
 
-void sal_register(sal_State *S, const char *libname, const sal_Reg *list)
+static void do_register(sal_State *S, const char *libname, const sal_Reg *list)
 {
     if (libname) {
         sal_getglobal(S, libname);
@@ -292,6 +299,36 @@ void sal_register(sal_State *S, const char *libname, const sal_Reg *list)
             sal_setglobal(S, list->name);
         }
     }
+}
+
+void sal_register(sal_State *S, const char *libname, const sal_Reg *list)
+{
+    struct sal_jmp j;
+    ptrdiff_t top;
+    if (S->jmp) {       /* in a protected call: an error goes to that call, as from each other function */
+        do_register(S, libname, list);
+        return;
+    }
+    /* Not protected. This is the usual case: a host registers its functions directly after sal_open. An error has
+     * no place to go to, and the only possible one is "not enough memory". Catch it, so that the program does not
+     * stop: some functions are then missing, and sal_register_failed tells the host. */
+    top = S->sp - S->stack;
+    j.prev = NULL;
+    S->jmp = &j;
+    if (setjmp(j.b) == 0) {
+        do_register(S, libname, list);
+    } else {
+        S->fatal = 0;
+        S->sp = S->stack + top;
+        setnil(&S->errval);
+        S->reg_failed = 1;
+    }
+    S->jmp = NULL;
+}
+
+int sal_register_failed(sal_State *S)
+{
+    return S->reg_failed;
 }
 
 /* ---- Errors ---- */

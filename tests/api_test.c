@@ -442,9 +442,78 @@ static void test_alloc_failures(void)
     printf("alloc failures: %zu allocation points x 2 modes\n", total + 2);
 }
 
+/* A native function that uses the interface incorrectly: the result is nil or an error, and never memory of the
+ * function that called it. */
+static int f_misuse(sal_State *S, int nargs)
+{
+    int ok = 1;
+    (void)nargs;                                        /* called with 2 arguments */
+    ok = ok && sal_type(S, 0) == SAL_TNIL;              /* there is no index 0 */
+    ok = ok && sal_type(S, -2) == SAL_TNUMBER;
+    ok = ok && sal_type(S, -3) == SAL_TNIL;             /* below the first argument */
+    ok = ok && sal_type(S, -100000) == SAL_TNIL;
+    sal_pop(S, 100);                                    /* more than there is */
+    ok = ok && sal_gettop(S) == 0;
+    sal_pop(S, -5);
+    ok = ok && sal_gettop(S) == 0;
+    sal_pushinteger(S, 1);
+    sal_settop(S, -50);
+    ok = ok && sal_gettop(S) == 0;
+    sal_pushinteger(S, 7);
+    ok = ok && sal_pcall(S, 3, 0) == SAL_ERRRUN;        /* a call with 3 arguments, but the stack has 1 value */
+    ok = ok && sal_gettop(S) == 2 && sal_type(S, -1) == SAL_TSTRING;
+    ok = ok && sal_pcall(S, -1, 0) == SAL_ERRRUN;
+    sal_settop(S, 0);
+    sal_pushboolean(S, ok);
+    return 1;
+}
+
+static int f_misuse_setup(sal_State *S, int nargs)
+{
+    static const sal_Reg funcs[] = {{"misuse", f_misuse}, {NULL, NULL}};
+    (void)nargs;
+    sal_register(S, NULL, funcs);
+    return 0;
+}
+
+static void test_misuse(void)
+{
+    Mem m;
+    sal_Config cfg;
+    sal_State *S;
+
+    memset(&m, 0, sizeof m);
+    memset(&cfg, 0, sizeof cfg);
+    cfg.alloc = talloc;
+    cfg.alloc_ud = &m;
+    cfg.write = capture;
+    S = sal_open(&cfg);
+    CHECK(S != NULL);
+    sal_pushcfunction(S, f_misuse_setup);
+    CHECK(sal_pcall(S, 0, 0) == SAL_OK);
+    outlen = 0;
+    CHECK(run(S, "local a, b = 'caller', 'values'; print(misuse(1, 2), a, b)") == SAL_OK);
+    CHECK(strcmp(outbuf, "true\tcaller\tvalues\n") == 0);
+    /* More results than the stack can hold */
+    CHECK(sal_load(S, "return 1", 8, "t") == SAL_OK && sal_pcall(S, 0, 1000000) == SAL_ERRRUN);
+    sal_settop(S, 0);
+    sal_close(S);
+    CHECK(m.outstanding == 0 && m.bad == 0);
+
+    /* Limits that make no sense give no state, and no crash */
+    memset(&m, 0, sizeof m);
+    cfg.mem_limit = 16;
+    CHECK(sal_open(&cfg) == NULL && m.outstanding == 0);
+    cfg.mem_limit = 0;
+    cfg.stack_slots = 0x7fffffff;
+    m.fail_at = 2;                  /* a test must not really get this much memory: the second block fails */
+    CHECK(sal_open(&cfg) == NULL && m.outstanding == 0);
+}
+
 int main(void)
 {
     test_basic();
+    test_misuse();
     test_memlimit();
     test_alloc_failures();
     printf("api %s %d/%d\n", failures ? "FAILED" : "ok", checks - failures, checks);

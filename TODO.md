@@ -18,6 +18,8 @@ The owner approved this sequence on 2026-12-08, after the first A0 test. All of 
 4. Done: the test on the same board (the results are below A7).
 5. Done: the chip facts for the model (`chip.info`, see below A7); the first board (Freenove) has the new partition table and firmware 0.9.
 
+Done on 2026-12-10 (firmware 0.10, bridge 0.3; the owner asked to continue with the open items): B3, E1, E2, H8.1 and H9 of E3, a first part of E7, and a correction of the bridge (see D2). Section F is new.
+
 The owner did not decide the subsequent steps. Candidates: a conversation that shows if the model uses `chip.info` (see A7), the watchdog for the agent task (D1), A9 (pictures), A10 (second I2C bus), B3 and B5.
 
 ## A. Find and drive peripherals
@@ -79,7 +81,9 @@ What the board can do now: `gpio`, `i2c` (with `i2c.scan`; one bus only, `I2C_NU
   - Not done: a message cannot interrupt a script of the model that runs. It waits until the script ends. `/stop` then the message, or the message then `/stop`, gives that effect.
 - [ ] **B2. Loop detection.** If the model sends the same script again and again, put a warning into the `[harness]` line, and stop after more repeats. (`zenclaw` `agent/src/core/tool_loop.rs`: warning, critical and stop at 10, 20 and 30.)
   - Low priority: the spending cap already stops a loop, and we did not see a loop in the tests.
-- [ ] **B3. Total retry time.** The waits are already limited: 4 attempts, and a `retry-after` value counts up to 120 seconds only (`ag_loop.c`, line 413; `ag_api.c`, line 336). Thus the waits of one request are 6 minutes at most, and `/stop` ends a wait. The gap is the read from the network: one attempt can stall for 180 seconds, and `/stop` has no effect during that time (README "Limits"). The read loop already waits in steps of 1 second or less (`firmware/agent/main/net.c`, `tls_read`), so a check for the stop request there is a small change. Do this, and do not add a total time. (`esp32-agent` `llm.rs`, lines 192 to 360.)
+- [x] **B3. Total retry time.** (Done on 2026-12-10, firmware 0.10; see the end of this item.) The waits are already limited: 4 attempts, and a `retry-after` value counts up to 120 seconds only (`ag_loop.c`, line 413; `ag_api.c`, line 336). Thus the waits of one request are 6 minutes at most, and `/stop` ends a wait. The gap is the read from the network: one attempt can stall for 180 seconds, and `/stop` has no effect during that time (README "Limits"). The read loop already waits in steps of 1 second or less (`firmware/agent/main/net.c`, `tls_read`), so a check for the stop request there is a small change. Do this, and do not add a total time. (`esp32-agent` `llm.rs`, lines 192 to 360.)
+  - Done: `tls_read` and `tls_write` ask a function of the firmware (`net_set_stop`) if the user wants to stop, and then fail. The harness sees the failed read, asks its `poll` function, and reports "interrupted" with no new try (`ag_http.c`). A write now has a timeout too (5 seconds for each step, 60 seconds in total). Tested on the board with the real API: `/stop` while the board waited for the reply ended the turn in 0.2 seconds. Host tests: a failed read with and without a stop request.
+  - Not done: the start of the connection (`esp_tls_conn_new_sync`, 20 seconds at most) cannot be stopped. Not tested on the board: a network that really stalls.
 - [ ] **B4. Plan with checks.** A `sal` helper that runs a list of steps, compares each result with an expected value, and stops at the first difference. Optional. (`mimiclaw` tool `run_plan`.)
   - *Proposal: remove this item.* The model can write this in a script of ten lines when it needs it.
 - [ ] **B5. Keep the TLS connection open.** (New.) Each request opens a new connection, and the handshake takes 1 to 2 seconds on the board. A driver session has many short requests (14 to 20 in the tests), so this time is a large part of each step. A background task is also up to 2 seconds late during the handshake. Analyze: keep one connection for the next request, and open a new one when the server closed it.
@@ -102,6 +106,7 @@ Each item has a recommendation. D1, D4 and D6 are decided and done. The owner di
   *Recommendation: turn it on.* When the model tests a driver with `reg`, the board will stop sometimes. With this setting it resets, and the reset record tells the model which script caused it. First make sure on the board that a long usual script does not cause a reset.
 - [ ] **D2. The bridge deletes its keys automatically** (`firmware/blebridge/main/main.c`, lines 279 to 321). A device that copies the address of the board can make the bridge delete its keys. It cannot take the link, because a new pairing needs the 6-digit code from the USB port of the board. But after this, somebody must use the USB port of the board to pair again.
   *Recommendation: do not delete automatically.* Stop (`@hold`) and tell the user to send `--unpair`. A normal new pairing needs the USB port of the board anyway, for the code.
+  - Related, done on 2026-12-10 (bridge 0.3): a bridge that has keys connects only to the board that the keys are for. Before, it took the first board with a name that starts with `lain-`. With two esp-lain boards in range it sometimes connected to the incorrect board, started a pairing that failed, and that board counted a failed pairing (5 of them lock new pairings). Seen on the two test boards, and tested after the change (README, "Test results on the board"). Not done: a bridge without keys cannot be told which board to pair with.
 - [ ] **D3. Loops in C library functions do not use the instruction budget** (`table.sort`, `table.concat`, string search, `collectgarbage`). The memory limit of a script (2 MB) limits the work of one call to some tens of milliseconds, and the time limit still operates between instructions.
   *Recommendation: no change now. Low priority.*
 - [x] **D4. The application partition was approximately 87% full** (done on 2026-12-08, firmware 0.9: `ota_0` and `ota_1` with 3 MB each, `otadata`, 4 MB for the files, 5.9 MB without a partition; the application now uses 43% of its partition. The two boards have the new table since 2026-12-08; their files were copied to the computer and back with `tools/files.py`.)
@@ -130,15 +135,31 @@ Each item has a recommendation. D1, D4 and D6 are decided and done. The owner di
 
 (New section.) Two external reviews of 2026-12-07 found these points, and they are not corrected. The numbers are those of the review files, which are not in the repository. The main goal makes the model write more scripts, so the points in the interpreter come first.
 
-- [ ] **E1. Interpreter:** H2 (overflow in a 32-bit multiplication), H3 (the remaining parts: the limits in `idx2val`, the argument checks in `sal_call` and `sal_pcall`).
-- [ ] **E2. Host program:** H17 (`host/main.c`: overflow when the input comes from a pipe; we can reproduce it).
+- [x] **E1. Interpreter:** H2 (overflow in a 32-bit multiplication), H3 (the remaining parts: the limits in `idx2val`, the argument checks in `sal_call` and `sal_pcall`).
+  - Done on 2026-12-10. H2: the memory limit is compared by subtraction; each array size goes through `salx_arraybytes`, which reports "not enough memory" if the product does not fit; the growth of tables, arrays and string buffers stops before a number goes around; `sal_open` refuses a memory limit that is smaller than the state. H3: index 0 and a negative index below the values of the function give nil; `sal_pop` and `sal_settop` do not go below these values; `sal_call` and `sal_pcall` report a call whose function and arguments are not on the stack, and a number of results that the stack cannot hold. Tests: `tests/api_test.c` (`test_misuse`). The 32-bit cases of H2 cannot occur on the 64-bit host, so they have no test.
+- [x] **E2. Host program:** H17 (`host/main.c`: overflow when the input comes from a pipe; we can reproduce it). Done on 2026-12-10: the file is read in pieces, and `tests/run.sh` runs a short and a long script from a pipe.
 - [ ] **E3. Harness:** H8.1 (`ag_open`: checks for NULL and for line ends in the key), H9, H4, H18.
+  - Done on 2026-12-10: H8.1 and H9. `ag_open` refuses a NULL configuration and a transport with a missing function. The key is examined before each request, because the firmware gives the key after `ag_open`: an empty key or a character that is not printable ASCII gives an error with no connection and no new try. H9: `sal_register` outside a protected call does not stop the program when memory is short; it records the failure (`sal_register_failed`), and `ag_open` then returns NULL. Before, the board reset in this condition.
+  - Open: H4 (work during `load` that the instruction budget does not count), H18 (`tools/flash_remote.sh`: quotes, a private temporary directory).
 - [ ] **E4. Firmware:** H15, second point (a NimBLE GAP function is called from an `esp_timer` callback; examine first).
 - [ ] **E5. Strict parsing of HTTP and SSE:** M7, M8, M11, M12. The other side is the API server, and TLS makes sure of its identity, so the risk is small.
 - [ ] **E6. Others:** M23, M27, M32.
 - [ ] **E7. Tests:** there is no test that makes memory allocation fail in the harness. Thus the corrections for C5 and H7 have no test.
+  - First part done on 2026-12-10: `tests/agent_test.c` (`test_open_alloc`) makes each allocation of `ag_open` fail, one at a time and from one point on. Open: the same for a turn (requests, the context, scripts).
 
 The second review proposed this sequence: H17, H3, H2, H9, H8.1.
+
+## F. Two esp-lain boards that talk through Bluetooth
+
+(New on 2026-12-10. An idea of the owner. Nothing is decided, and nothing of it is in the firmware.)
+
+- **Not possible with firmware 0.10.** Each board is a Bluetooth peripheral with one connection. The central role and the scanner are not in the build (`firmware/agent/sdkconfig.defaults`), so one board cannot find or call a different board. The bridge has this code (`firmware/blebridge/main/main.c`: scan, connect, pairing as the central, the client side of the serial service), and most of it can be used again.
+- **Memory is not the obstacle.** Measured on 2026-12-10 with a test build (central role and scanner on, 2 connections, not in the repository): free internal RAM when idle 60.6 KB, against 62.6 KB with firmware 0.9 on the same board. The application was 28 KB larger. Not measured: a scan that runs, and a second connection that is open during a conversation with the model.
+- **The serial service must not be the link between two boards.** A device that is paired with it has full control: it can send `/run`, `/key` and `/wipe`. A link between two models needs a service of its own that carries data only. Script functions (for example `peer.send(text)` and `peer.recv()`) then read and write a queue, and a line from the other board is never a command.
+- **Pairing.** The 6-digit code comes out on the USB port of one board, and it must go into the USB console of the other board (a new command). After that, the keys are in NVS on the two boards.
+- **Who starts a turn?** A background task can read the queue, but it cannot start a turn of the model (see A5). If a message from the other board can start a turn, two boards can make each other spend money without a person. This needs a rule together with the spending cap: for example a limit of turns that a peer can start, or only a person can start a turn and the models read the queue during it.
+- **A test with no firmware change:** a program on the computer that is connected to two boards and copies the answer of one model into a message for the other one. It shows what two models do with each other before we write the Bluetooth part. It costs model money for the two boards.
+- *Proposal:* first the test on the computer; then the data link for scripts (central role, the service, pairing, `peer` functions); decide about turns that a peer starts only after that.
 
 ## Already in esp-lain (no work)
 

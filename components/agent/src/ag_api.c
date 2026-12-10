@@ -329,6 +329,18 @@ int ag_api_request(ag_Agent *A, ag_Reply *r)
     agb_init(&r->content, A);
     agb_putc(&r->content, '[');
 
+    {   /* The key goes into a header line as it is. The platform can change it after ag_open, so examine it for
+         * each request: only printable ASCII without a space. Not a network problem: no new try. */
+        const unsigned char *k = (const unsigned char *)A->cfg.api_key;
+        size_t i;
+        for (i = 0; k[i] > 0x20 && k[i] < 0x7f; i++)
+            ;
+        if (i == 0 || k[i]) {
+            agb_free(&r->content);
+            seterr(r, 0, i ? "the API key has a character that is not permitted" : "there is no API key");
+            return -1;
+        }
+    }
     rc = ag_http_post(A, &h, A->cfg.api_path, emit_request, NULL, on_body, &st, err, sizeof err);
     if (h.status && h.status != 200) {
         api_error(r, h.status, st.errbody.p ? st.errbody.p : "", st.errbody.p ? st.errbody.p + st.errbody.len : "");

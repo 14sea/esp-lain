@@ -496,7 +496,12 @@ static int call_protected(sal_State *S, int nargs)
 
 void sal_call(sal_State *S, int nargs, int nresults)
 {
-    Value *f = S->sp - nargs - 1;
+    Value *f;
+    if (nargs < 0 || S->sp - S->cbase < (ptrdiff_t)nargs + 1)
+        salx_error(S, "call: the function and its arguments are not on the stack");
+    f = S->sp - nargs - 1;
+    if (nresults > 0 && (S->stack + S->stack_size) - f < nresults)
+        salx_error(S, "stack overflow");
     if (S->ccalls >= SAL_MAX_CCALLS)
         salx_error(S, "stack overflow (native calls nested too deep)");
     S->ccalls++;
@@ -520,7 +525,9 @@ void sal_call(sal_State *S, int nargs, int nresults)
 int sal_pcall(sal_State *S, int nargs, int nresults)
 {
     struct sal_jmp j;
-    ptrdiff_t fo = (S->sp - nargs - 1) - S->stack;
+    /* With incorrect arguments there is no function slot: sal_call reports this, and the message goes on the top. */
+    int bad = nargs < 0 || S->sp - S->cbase < (ptrdiff_t)nargs + 1;
+    ptrdiff_t fo = (bad ? S->sp : S->sp - nargs - 1) - S->stack;
     int nframes = S->nframes, nhandlers = S->nhandlers, ccalls = S->ccalls;
     Value *cbase = S->cbase;
     volatile int status = SAL_OK;

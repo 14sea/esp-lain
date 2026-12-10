@@ -41,7 +41,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.9"
+#define VERSION "0.10"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -504,6 +504,11 @@ static int agent_idle(void)
     return s_agent ? ag_tasks_run(s_agent) : -1;
 }
 
+static int stop_wanted(void)
+{
+    return s_interrupt;
+}
+
 /* One sentence of the user to the model. The checks before it are done. Returns what ag_turn returns. */
 static int model_turn(const char *text)
 {
@@ -539,6 +544,7 @@ static void agent_task(void *arg)
     if (!agent_start())
         say("error: cannot start the script state");
     net_set_idle(agent_idle);
+    net_set_stop(stop_wanted);
     s_busy = false;
     say("esp-lain %s ready. Credentials live in RAM only: send /wifi (or /eap) and /key.", VERSION);
     for (;;) {

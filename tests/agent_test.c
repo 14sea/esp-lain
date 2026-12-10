@@ -55,10 +55,15 @@ static int t_write(void *ud, const void *data, size_t len)
     return 0;
 }
 static ag_Agent *read_agent;     /* not NULL: the transport runs the background tasks while it "waits", as a platform does */
+static int read_fails;           /* this many reads fail: a connection that broke, or a wait that the platform ended */
 static int t_read(void *ud, void *buf, size_t cap)
 {
     size_t n = net.curlen - net.pos;
     (void)ud;
+    if (read_fails > 0) {
+        read_fails--;
+        return -1;
+    }
     if (read_agent) {
         net.clock += 40;
         ag_tasks_run(read_agent);
@@ -1033,6 +1038,26 @@ static void test_user_control(void)
     CHECK(more_calls == 0 && more_pending != NULL);
     CHECK(strstr(events, "<RESULT:stopped: interrupted by the user>") != NULL && strstr(events, "<STATUS:interrupted>") != NULL);
     more_pending = NULL;
+    /* The user interrupts while the transport waits for data, and the platform ends the read: this is not a
+     * network error, so the harness does not try the request again. */
+    net_reset(4096);
+    net_add(t1);
+    net_add(t1);
+    read_fails = 1;
+    ctl_calls = 0, ctl_interrupt_at = 1;
+    events[0] = 0;
+    CHECK(ag_turn(A, "wait", 4) < 0);
+    ctl_interrupt_at = 0;
+    CHECK(net.opens == 1 && read_fails == 0 && net.slept_ms == 0);
+    CHECK(strstr(events, "<ERROR:interrupted>") != NULL && strstr(events, "retrying") == NULL);
+    /* The same failed read without a stop request is a network error: the harness tries again. */
+    net_reset(4096);
+    net_add(t1);
+    net_add(t1);
+    read_fails = 1;
+    events[0] = 0;
+    CHECK(ag_turn(A, "wait", 4) == 0);
+    CHECK(net.opens == 2 && strstr(events, "retrying") != NULL && strstr(events, "<TEXT:one>") != NULL);
     ag_close(A);
     ctl_agent = NULL;
     free(t1), free(t2), free(r1), free(r2);
@@ -1168,6 +1193,33 @@ static void test_provider(void)
                 ag_close(G);
             bad.api_path = NULL;
         }
+        CHECK(ag_open(NULL) == NULL);
+        bad.transport.read = NULL;      /* each function of the transport is necessary */
+        CHECK(ag_open(&bad) == NULL);
+        bad.transport.read = t_read;
+        bad.transport.close = NULL;
+        CHECK(ag_open(&bad) == NULL);
+        bad.transport.close = t_close;
+        {       /* a key that would add a header line, and an empty key: no connection, no new try */
+            static char key[40];
+            static const char *const keys[] = {"sk-test\r\nX-Bad: 1", "sk test", "sk-\x7f", ""};
+            ag_Agent *G;
+            size_t ki;
+            bad.api_key = key;
+            bad.event = on_event;
+            strcpy(key, "sk-test-KEY");
+            G = ag_open(&bad);
+            CHECK(G != NULL);
+            for (ki = 0; G && ki < sizeof keys / sizeof keys[0]; ki++) {
+                strcpy(key, keys[ki]);      /* the platform changes the key after ag_open, as the firmware does */
+                net_reset(4096);
+                CHECK(ag_turn(G, "hi", 2) < 0);
+                CHECK(net.opens == 0 && net.slept_ms == 0 && strstr(events, "API key") != NULL);
+            }
+            if (G)
+                ag_close(G);
+            bad.api_key = "sk-test-KEY";
+        }
         bad.api_host = "api.anthropic.com\r\nX-Bad: 1";
         CHECK(ag_open(&bad) == NULL);
         bad.api_host = "";
@@ -1178,6 +1230,98 @@ static void test_provider(void)
         bad.api_path = "/v1/messages HTTP/1.1";
         CHECK(ag_open(&bad) == NULL);
     }
+}
+
+/* ---- Not enough memory when the harness starts: ag_open gives NULL or a complete agent, and it does not stop the
+ * program (the functions of scripts are registered outside a protected call). ---- */
+static struct {
+    size_t count, fail_at, outstanding;
+    int once;
+} am;
+static void *a_alloc(void *ud, void *p, size_t osize, size_t nsize)
+{
+    void *q;
+    (void)ud;
+    if (nsize == 0) {
+        if (p)
+            am.outstanding -= osize;
+        free(p);
+        return NULL;
+    }
+    am.count++;
+    if (am.fail_at && (am.once ? am.count == am.fail_at : am.count >= am.fail_at))
+        return NULL;
+    q = realloc(p, nsize);
+    if (q)
+        am.outstanding += nsize - (p ? osize : 0);
+    return q;
+}
+static int f_one(sal_State *S, int nargs)
+{
+    (void)nargs;
+    sal_pushinteger(S, 1);
+    return 1;
+}
+static void a_setup(ag_Agent *A, sal_State *S, void *ud)
+{
+    static const sal_Reg funcs[] = {{"one", f_one}, {"two", f_one}, {NULL, NULL}};
+    (void)A;
+    (void)ud;
+    sal_register(S, "plat", funcs);     /* as a platform does: not in a protected call */
+    sal_register(S, NULL, funcs);
+}
+
+static void test_open_alloc(void)
+{
+    ag_Config c;
+    ag_Agent *A;
+    size_t total, k;
+    int mode, opened = 0, refused = 0;
+
+    memset(&c, 0, sizeof c);
+    c.transport.open = t_open;
+    c.transport.write = t_write;
+    c.transport.read = t_read;
+    c.transport.close = t_close;
+    c.now_ms = t_now;
+    c.sleep_ms = t_sleep;
+    c.api_key = "sk-test-KEY";
+    c.alloc = a_alloc;
+    c.setup_script = a_setup;
+    memset(&am, 0, sizeof am);
+    A = ag_open(&c);
+    CHECK(A != NULL);
+    if (!A)
+        return;
+    CHECK(strcmp(run(A, "return plat.one() + two()"), "=> 2") == 0);
+    ag_close(A);
+    total = am.count;
+    CHECK(am.outstanding == 0 && total > 20);
+    for (mode = 0; mode < 2; mode++) {      /* 0: all fail from the k-th on; 1: only the k-th fails */
+        for (k = 1; k <= total + 1; k++) {
+            memset(&am, 0, sizeof am);
+            am.fail_at = k;
+            am.once = mode;
+            A = ag_open(&c);
+            if (A) {
+                opened++;
+                am.fail_at = 0;
+                if (strcmp(run(A, "return plat.one() + two()"), "=> 2") != 0) {
+                    failures++;
+                    printf("FAIL: ag_open gave an agent with missing functions (k=%zu, mode %d)\n", k, mode);
+                }
+                ag_close(A);
+            } else
+                refused++;
+            if (am.outstanding != 0) {
+                failures++;
+                printf("FAIL: ag_open with a failed allocation at %zu (mode %d): %zu bytes not freed\n", k, mode, am.outstanding);
+                return;
+            }
+            checks++;
+        }
+    }
+    CHECK(opened > 0 && refused > 2 * 20);
 }
 
 int main(void)
@@ -1195,6 +1339,7 @@ int main(void)
     test_tasks();
     test_user_control();
     test_provider();
+    test_open_alloc();
     net_reset(1);
     if (failures)
         printf("agent FAILED %d/%d\n", checks - failures, checks);

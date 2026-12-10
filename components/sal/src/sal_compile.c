@@ -85,7 +85,7 @@ static SAL_NORETURN void syntax_error(Lex *L, const char *msg)
 static void save(Lex *L, int c)
 {
     if (L->buflen + 1 > L->bufcap) {
-        size_t nc = L->bufcap ? L->bufcap * 2 : 64;
+        size_t nc = L->bufcap ? salx_arraybytes(L->S, L->bufcap, 2) : 64;
         L->buf = salx_realloc(L->S, L->buf, L->bufcap, nc);
         L->bufcap = nc;
     }
@@ -510,12 +510,12 @@ static int emit(FuncState *fs, uint32_t ins)
     int line = fs->L->lastline;
     if (p->ncode == p->capcode) {
         int nc = p->capcode ? p->capcode * 2 : 32;
-        p->code = salx_realloc(S, p->code, (size_t)p->capcode * sizeof(uint32_t), (size_t)nc * sizeof(uint32_t));
+        p->code = salx_realloc(S, p->code, (size_t)p->capcode * sizeof(uint32_t), salx_arraybytes(S, (size_t)nc, sizeof(uint32_t)));
         p->capcode = nc;
     }
     if (p->ncode == p->caplines) {
         int nc = p->caplines ? p->caplines * 2 : 32;
-        p->lines = salx_realloc(S, p->lines, (size_t)p->caplines * sizeof(uint16_t), (size_t)nc * sizeof(uint16_t));
+        p->lines = salx_realloc(S, p->lines, (size_t)p->caplines * sizeof(uint16_t), salx_arraybytes(S, (size_t)nc, sizeof(uint16_t)));
         p->caplines = nc;
     }
     p->code[p->ncode] = ins;
@@ -580,7 +580,7 @@ static int addk(FuncState *fs, const Value *v)
     }
     if (p->nk == p->capk) {
         int nc = p->capk ? p->capk * 2 : 8;
-        p->k = salx_realloc(fs->L->S, p->k, (size_t)p->capk * sizeof(Value), (size_t)nc * sizeof(Value));
+        p->k = salx_realloc(fs->L->S, p->k, (size_t)p->capk * sizeof(Value), salx_arraybytes(fs->L->S, (size_t)nc, sizeof(Value)));
         p->capk = nc;
     }
     if (p->nk >= MAX_AX)
@@ -1264,7 +1264,7 @@ static void body(Lex *L, ExpDesc *e, int ismethod, int line)
     parent = L->fs;
     if (parent->p->np == parent->p->capp) {
         int nc = parent->p->capp ? parent->p->capp * 2 : 4;
-        parent->p->p = salx_realloc(L->S, parent->p->p, (size_t)parent->p->capp * sizeof(Proto *), (size_t)nc * sizeof(Proto *));
+        parent->p->p = salx_realloc(L->S, parent->p->p, (size_t)parent->p->capp * sizeof(Proto *), salx_arraybytes(L->S, (size_t)nc, sizeof(Proto *)));
         parent->p->capp = nc;
     }
     idx = parent->p->np;

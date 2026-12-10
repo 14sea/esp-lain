@@ -59,6 +59,16 @@ expect err_syntax.lua "" 1 "" "syntax error: err_syntax.lua:2: unexpected symbol
 expect err_deep.lua "" 1 "" "stack overflow"
 expect err_value.lua "" 1 "" "(error value is not a string)"
 
+# The script comes through a pipe, which has no size: small, and larger than the first buffer of the reader.
+good=1
+for bin in build/sal build/sal-san; do
+    out=$(printf 'print(1 + 1)\n' | $bin /dev/stdin 2>&1)
+    if [ "$?" != 0 ] || [ "$out" != 2 ]; then echo "FAIL [$bin] pipe: $out"; fail=1; good=0; fi
+    out=$( (awk 'BEGIN { for (i = 0; i < 4000; i++) print "x = (x or 0) + 1" }'; echo 'print(x)') | $bin /dev/stdin 2>&1)
+    if [ "$?" != 0 ] || [ "$out" != 4000 ]; then echo "FAIL [$bin] long pipe: $out"; fail=1; good=0; fi
+done
+if [ $good = 1 ]; then echo "ok   script from a pipe"; fi
+
 if build/api_test; then echo "ok   api_test"; else echo "FAIL api_test"; fail=1; fi
 
 if [ $fail = 0 ]; then echo "ALL TESTS PASSED"; else echo "SOME TESTS FAILED"; exit 1; fi

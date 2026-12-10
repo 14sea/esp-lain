@@ -305,6 +305,10 @@ int ag_script_open(ag_Agent *A)
     ag_task_open(A);
     if (A->cfg.setup_script)
         A->cfg.setup_script(A, A->S, A->cfg.setup_ud);
+    /* Not enough memory for a function table: a state with missing functions is of no use. ag_open then fails
+     * and closes the state. */
+    if (sal_register_failed(A->S))
+        return -1;
     return 0;
 }
 

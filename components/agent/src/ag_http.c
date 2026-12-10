@@ -296,7 +296,13 @@ int ag_http_post(ag_Agent *A, ag_Http *h, const char *path, ag_EmitFn emit, void
     for (;;) {
         n = t->read(t->ud, rbuf, sizeof rbuf);
         if (n < 0) {
-            snprintf(err, errcap, "connection lost while reading the response");
+            /* A transport can end a read that waits when the user wants to stop. This is not a network error:
+             * do not try the request again. */
+            if (A->cfg.poll && A->cfg.poll(A->cfg.plat_ud)) {
+                A->aborted = 1;
+                snprintf(err, errcap, "interrupted");
+            } else
+                snprintf(err, errcap, "connection lost while reading the response");
             break;
         }
         if (n == 0) {

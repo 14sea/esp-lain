@@ -21,3 +21,6 @@ void net_transport(ag_Transport *t);    /* fill in the transport layer for esp_t
 /* fn is called again and again while a read of the transport waits for data. It returns the milliseconds after which it
  * wants the next call (-1 = no wish). It runs in the task that reads. */
 void net_set_idle(int (*fn)(void));
+/* fn tells if the user wants to stop (not 0 = yes). A read or a write of the transport that waits then fails at
+ * once (a read: within 1 second), and does not wait for its timeout. */
+void net_set_stop(int (*fn)(void));
