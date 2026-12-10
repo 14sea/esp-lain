@@ -129,7 +129,7 @@ static void render(ag_Buf *out, const ag_Msg *m, size_t limit)
         } else if (agj_streq(t, te, "tool_result")) {
             agb_puts(out, "[result] ");
             if (agj_get(it, ee, "content", &v, &ve))
-                agj_str(out, v, ve);
+                ag_result_text(out, v, ve);
         } else if (agj_streq(t, te, "thinking")) {
             agb_puts(out, "[thinking]");
         } else {
@@ -262,7 +262,108 @@ static int f_ctx_stats(sal_State *S, int nargs)
     return 1;
 }
 
-static const sal_Reg base_funcs[] = {{"help", f_help}, {"millis", f_millis}, {"sleep", f_sleep}, {NULL, NULL}};
+/* ---- Pictures for the model ---- */
+
+static unsigned be16(const unsigned char *p)
+{
+    return (unsigned)p[0] << 8 | p[1];
+}
+
+/* The kind and the size of a picture file. Returns the media type and the short name; or NULL, and *why says what is
+ * incorrect. The API refuses a request with data that it cannot read as a picture, so the examination is here first:
+ * the usual error is a camera frame that is not complete. */
+static const char *pic_kind(const unsigned char *d, size_t n, unsigned *w, unsigned *h, const char **name, const char **why)
+{
+    *why = "the data is not a JPEG, PNG or GIF file";
+    if (n >= 24 && memcmp(d, "\x89PNG\r\n\x1a\n", 8) == 0 && memcmp(d + 12, "IHDR", 4) == 0) {
+        *w = be16(d + 18) | (d[16] || d[17] ? 0x10000u : 0);
+        *h = be16(d + 22) | (d[20] || d[21] ? 0x10000u : 0);
+        *name = "PNG";
+        return "image/png";
+    }
+    if (n >= 10 && (memcmp(d, "GIF87a", 6) == 0 || memcmp(d, "GIF89a", 6) == 0)) {
+        *w = d[6] | (unsigned)d[7] << 8;
+        *h = d[8] | (unsigned)d[9] << 8;
+        *name = "GIF";
+        return "image/gif";
+    }
+    if (n >= 4 && d[0] == 0xFF && d[1] == 0xD8) {
+        size_t i = 2;
+        *name = "JPEG";
+        if (d[n - 2] != 0xFF || d[n - 1] != 0xD9) {
+            *why = "the JPEG data does not end with FF D9: the picture is not complete, or bytes follow its end";
+            return NULL;
+        }
+        *why = "the JPEG data is damaged before the start of the picture data";
+        while (i + 4 <= n) {
+            unsigned m;
+            size_t len;
+            if (d[i] != 0xFF)
+                return NULL;
+            while (i < n && d[i] == 0xFF)       /* a marker can have more than one FF */
+                i++;
+            if (i + 2 >= n)
+                return NULL;
+            m = d[i++];
+            if (m == 0x01 || (m >= 0xD0 && m <= 0xD8))  /* markers without a length */
+                continue;
+            len = be16(d + i);
+            if (m == 0xDA || m == 0xD9 || len < 2 || len > n - i)
+                return NULL;
+            if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {    /* a frame header */
+                if (len < 7)
+                    return NULL;
+                *h = be16(d + i + 3);
+                *w = be16(d + i + 5);
+                return "image/jpeg";
+            }
+            i += len;
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+static int f_see(sal_State *S, int nargs)
+{
+    ag_Agent *A = agent_of(S);
+    size_t n, before, lines_before;
+    const unsigned char *d = (const unsigned char *)sal_checklstring(S, 1, &n);
+    const char *type, *name = "", *why = "";
+    unsigned w = 0, h = 0;
+    (void)nargs;
+    if (!A->pics_on || A->cur_task)
+        sal_error(S, "see() operates only in a script that you run in a turn: not in a background task and not in a boot script");
+    if (!A->pics_model)
+        sal_error(S, "this model cannot get pictures");
+    if (A->npics >= AG_PICS_MAX)
+        sal_error(S, "a script can give %d pictures at most", AG_PICS_MAX);
+    if (n > A->cfg.image_limit)
+        sal_error(S, "the picture has %d bytes; the limit is %d", (int)n, (int)A->cfg.image_limit);
+    type = pic_kind(d, n, &w, &h, &name, &why);
+    if (!type)
+        sal_error(S, "%s", why);
+    if (w < 1 || h < 1 || w > 8000 || h > 8000)
+        sal_error(S, "the picture is %u x %u pixels; the API takes 1 to 8000 for each side", w, h);
+    before = A->pics.len;
+    lines_before = A->pic_lines.len;
+    agb_puts(&A->pics, ",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"");
+    agb_puts(&A->pics, type);
+    agb_puts(&A->pics, "\",\"data\":\"");
+    agb_putb64(&A->pics, d, n);
+    agb_puts(&A->pics, "\"}}");
+    agb_printf(&A->pic_lines, "\n[picture %d: %s, %u x %u pixels, %lu bytes]", A->npics + 1, name, w, h, (unsigned long)n);
+    if (A->pics.oom || A->pic_lines.oom) {      /* take the half picture out again; the ones before it stay */
+        A->pics.oom = A->pic_lines.oom = 0;
+        A->pics.len = before;
+        A->pic_lines.len = lines_before;
+        sal_error(S, "not enough memory for the picture");
+    }
+    sal_pushinteger(S, ++A->npics);
+    return 1;
+}
+
+static const sal_Reg base_funcs[] = {{"help", f_help}, {"millis", f_millis}, {"sleep", f_sleep}, {"see", f_see}, {NULL, NULL}};
 static const sal_Reg ctx_funcs[] = {{"count", f_ctx_count}, {"get", f_ctx_get},         {"list", f_ctx_list},
                                     {"drop", f_ctx_drop},   {"compact", f_ctx_compact}, {"stats", f_ctx_stats},
                                     {NULL, NULL}};
@@ -296,6 +397,15 @@ int ag_script_open(ag_Agent *A)
     ag_adddoc(A, "help", "([name])", "Returns the descriptions of all functions that are not part of the standard libraries, or of one name or one group (\"fs\").");
     ag_adddoc(A, "millis", "()", "Milliseconds since the board started.");
     ag_adddoc(A, "sleep", "(ms)", "Waits. The time limit of the script still applies. Background tasks that are due run during the wait.");
+    ag_adddoc(A, "see", "(data)",
+              "Gives you a picture: data is a string with the bytes of a JPEG, PNG or GIF file, for example one frame of a camera. The picture "
+              "comes with the result of this script, after its text, and you see it then. The person does not see it. Returns the number of the "
+              "picture in this result (1 to 4). An error if the data is not such a file or is not complete (a JPEG file ends with FF D9), if it is "
+              "larger than 256 KB, or after 4 pictures. Cost: approximately width x height / 784 input tokens, thus 108 for 320 x 240, 414 for "
+              "640 x 480 and 2494 for 1600 x 1200. Start with a small picture and take a larger one only for details that you cannot read. A "
+              "picture stays in the conversation, and all its bytes go to the API again with each request (a third more than its size), so "
+              "requests become slower: remove old pictures with ctx.drop or ctx.compact when you do not need them. Operates only in a script "
+              "that you run in a turn: not in a background task and not in a boot script.");
     ag_adddoc(A, "ctx.list", "()", "Returns one line for each stored message: index, role, size, start of the text.");
     ag_adddoc(A, "ctx.get", "(i [, limit])", "Returns role, text, size in bytes of message i. The text is cut at limit bytes (default 2000).");
     ag_adddoc(A, "ctx.count", "()", "Number of stored messages.");
@@ -314,6 +424,8 @@ int ag_script_open(ag_Agent *A)
 
 void ag_script_close(ag_Agent *A)
 {
+    agb_free(&A->pics);
+    agb_free(&A->pic_lines);
     ag_task_close(A);
     if (A->S)
         sal_close(A->S);
@@ -396,7 +508,19 @@ static int run_chunk(ag_Agent *A, const char *code, size_t len, const char *chun
 
 int ag_script_run(ag_Agent *A, const char *code, size_t len, int timeout_ms, ag_Buf *res)
 {
-    return run_chunk(A, code, len, "run", timeout_ms, res);
+    int failed;
+    agb_reset(&A->pics);
+    agb_reset(&A->pic_lines);
+    A->npics = 0;
+    A->pics_on = 1;
+    failed = run_chunk(A, code, len, "run", timeout_ms, res);
+    A->pics_on = 0;
+    if (A->npics) {     /* after the text, which is already cut to its limit; each line starts with a line end */
+        size_t skip = res->len && res->p[res->len - 1] == '\n';
+        agb_put(res, A->pic_lines.p + skip, A->pic_lines.len - skip);
+    }
+    agb_free(&A->pic_lines);
+    return failed;
 }
 
 int ag_script_exec(ag_Agent *A, const char *code, size_t len, const char *chunkname, int timeout_ms, char *out, size_t outcap)

@@ -152,6 +152,33 @@ static size_t utf8_len(const unsigned char *s, size_t n)
     return 0;
 }
 
+void agb_putb64(ag_Buf *b, const void *data, size_t n)
+{
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const unsigned char *d = data;
+    char o[240];
+    size_t i, k = 0;
+    for (i = 0; i + 2 < n; i += 3) {
+        unsigned v = (unsigned)d[i] << 16 | (unsigned)d[i + 1] << 8 | d[i + 2];
+        o[k++] = T[v >> 18];
+        o[k++] = T[v >> 12 & 63];
+        o[k++] = T[v >> 6 & 63];
+        o[k++] = T[v & 63];
+        if (k == sizeof o) {
+            agb_put(b, o, k);
+            k = 0;
+        }
+    }
+    if (i < n) {
+        unsigned v = (unsigned)d[i] << 16 | (i + 1 < n ? (unsigned)d[i + 1] << 8 : 0);
+        o[k++] = T[v >> 18];
+        o[k++] = T[v >> 12 & 63];
+        o[k++] = i + 1 < n ? T[v >> 6 & 63] : '=';
+        o[k++] = '=';
+    }
+    agb_put(b, o, k);
+}
+
 void agb_putjstr(ag_Buf *b, const char *str, size_t n)
 {
     const unsigned char *s = (const unsigned char *)str;

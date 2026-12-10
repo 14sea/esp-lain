@@ -8,7 +8,8 @@
  * from the speaker, because of an incorrect clock bit and incorrect signal numbers.)
  *
  * All the numbers come from the macros of the ESP-IDF headers, so they are correct for the chip that we build for.
- * The bit fields of the registers of each peripheral are not here: there are too many of them.
+ * The bit fields of the registers of each peripheral are not here: there are too many of them. One exception: the
+ * camera part of LCD_CAM has 2 control registers only, and the camera is the main device of the board.
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -22,6 +23,7 @@
 #include "soc/io_mux_reg.h"
 #include "soc/gdma_reg.h"
 #include "soc/gdma_channel.h"
+#include "soc/lcd_cam_reg.h"
 #include "board.h"
 
 #define NONE (-1)
@@ -137,7 +139,7 @@ static const chip_per pers[] = {
 };
 #define NPERS ((int)(sizeof pers / sizeof pers[0]))
 
-static char s_text[2560];       /* only the agent task uses it */
+static char s_text[3072];       /* only the agent task uses it */
 static size_t s_len;
 
 static void add(const char *fmt, ...)
@@ -160,6 +162,8 @@ static void add_names(void)
     for (i = 0; i < NPERS; i++)
         add(", %s", pers[i].name);
 }
+
+static void add_cam(void);
 
 static void add_per(const chip_per *p)
 {
@@ -194,6 +198,28 @@ static void add_per(const chip_per *p)
         }
     }
     add("%s", p->note);
+    if (p->base == DR_REG_LCD_CAM_BASE)
+        add_cam();
+}
+
+#define CAM_OFF(r) ((unsigned)(LCD_CAM_##r##_REG - DR_REG_LCD_CAM_BASE))
+
+static void add_cam(void)
+{
+    add("\nRegisters of the camera part, offsets: CAM_CTRL 0x%X (bit %d: 1 = stop when the GDMA FIFO is full; bits %d to %d: threshold of the VSYNC "
+        "filter; bit %d update: write 1 after a change of this register; bit %d: 1 = an edge of VSYNC ends the data of GDMA (suc_eof), 0 = the "
+        "byte count in CAM_CTRL1 does; bits %d to %d: clock divider N, CAM_CLK = source / N; bits %d and %d: clock source, 0 = off, 3 = 160 MHz), "
+        "CAM_CTRL1 0x%X (bits 0 to 15: byte count - 1; bit %d inverts PCLK; bit %d VSYNC filter on; bit %d: 1 = 16 data pins, 0 = 8; bits %d, %d, "
+        "%d invert H_ENABLE, H_SYNC, VSYNC; bit %d: 1 = H_SYNC is used too; bit %d start; bit %d reset; bit %d FIFO reset), CAM_RGB_YUV 0x%X (0 = "
+        "no conversion), INT_RAW 0x%X and INT_CLR 0x%X (bit %d VSYNC, bit %d H_SYNC).\n",
+        CAM_OFF(CAM_CTRL), LCD_CAM_CAM_STOP_EN_S, LCD_CAM_CAM_VSYNC_FILTER_THRES_S, LCD_CAM_CAM_VSYNC_FILTER_THRES_S + 2, LCD_CAM_CAM_UPDATE_S,
+        LCD_CAM_CAM_VS_EOF_EN_S, LCD_CAM_CAM_CLKM_DIV_NUM_S, LCD_CAM_CAM_CLKM_DIV_NUM_S + 7, LCD_CAM_CAM_CLK_SEL_S, LCD_CAM_CAM_CLK_SEL_S + 1,
+        CAM_OFF(CAM_CTRL1), LCD_CAM_CAM_CLK_INV_S, LCD_CAM_CAM_VSYNC_FILTER_EN_S, LCD_CAM_CAM_2BYTE_EN_S, LCD_CAM_CAM_DE_INV_S,
+        LCD_CAM_CAM_HSYNC_INV_S, LCD_CAM_CAM_VSYNC_INV_S, LCD_CAM_CAM_VH_DE_MODE_EN_S, LCD_CAM_CAM_START_S, LCD_CAM_CAM_RESET_S,
+        LCD_CAM_CAM_AFIFO_RESET_S, CAM_OFF(CAM_RGB_YUV), CAM_OFF(LC_DMA_INT_RAW), CAM_OFF(LC_DMA_INT_CLR), LCD_CAM_CAM_VSYNC_INT_RAW_S,
+        LCD_CAM_CAM_HS_INT_RAW_S);
+    add("The interface takes a data byte at each PCLK edge while H_ENABLE is high. From a test with an OV2640 and not from the headers: after the "
+        "start bit, the first data that came was always the start of a frame.");
 }
 
 static void add_pins(void)
@@ -249,7 +275,11 @@ static void add_gdma(void)
     add("A descriptor has 3 words. Word 0: bits 0 to 11 the size of the buffer in bytes (at most 4095: 4096 becomes 0), bits 12 to 23 the number of "
         "data bytes (OUT: you write it; IN: GDMA writes it), bit 28 err_eof, bit 30 suc_eof (OUT: set it in the last descriptor), bit 31 owner (1 = "
         "GDMA). Word 1: the address of the buffer. Word 2: the address of the next descriptor, or 0. For a memory-to-memory transfer, set the bit in "
-        "CONF0 of the IN side and write the same free peripheral number to the two PERI_SEL registers.");
+        "CONF0 of the IN side and write the same free peripheral number to the two PERI_SEL registers.\n");
+    add("A buffer in PSRAM (dma.alloc(bytes, \"psram\")): GDMA moves its data in pieces. Bits %d and %d of CONF1 give the size of a piece: 0 = 16 "
+        "bytes (the value after a reset), 1 = 32, 2 = 64. The address of the buffer and the size in the descriptor must be multiples of it. The "
+        "descriptors must be in internal RAM.",
+        GDMA_IN_EXT_MEM_BK_SIZE_CH0_S, GDMA_IN_EXT_MEM_BK_SIZE_CH0_S + 1);
 }
 
 static int f_info(sal_State *S, int nargs)
@@ -289,5 +319,5 @@ void chip_setup_script(ag_Agent *A, sal_State *S)
               "of its registers, its clock bit and reset bit, its signal numbers for the GPIO matrix and its GDMA peripheral number; \"pins\" tells how "
               "to connect a signal to a pin; \"gdma\" gives the registers of a GDMA channel and the descriptor format. Without name: the list of "
               "names. Read these numbers here before you operate a peripheral with reg; do not take them from memory. The bit fields of the registers "
-              "of a peripheral are not included.");
+              "of a peripheral are not included (only \"lcd_cam\" has the ones of the camera part).");
 }

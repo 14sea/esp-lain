@@ -6,6 +6,9 @@
  *   - A clock, output, and polling (yield the CPU, check if the user wants to interrupt)
  * HTTP/1.1, chunked encoding, SSE and JSON are all done inside this component.
  *
+ * The one tool returns text. A script can also give pictures to the model (the script function see): they go into
+ * the result of the tool as image blocks.
+ *
  * The API key is kept in memory by the caller only. This component does not copy, store or print it.
  */
 #ifndef AGENT_H
@@ -98,6 +101,7 @@ typedef struct ag_Config {
     int script_timeout_ms;      /* Default script time limit; 0 = 10 seconds */
     int script_timeout_max_ms;  /* Longest time limit the model can ask for; 0 = 10 minutes */
     size_t result_limit;        /* Max bytes of script output sent back to the model; 0 = 6000 */
+    size_t image_limit;         /* Max bytes of one picture that a script gives to the model with see(); 0 = 256 KB */
 
     /* Called once after the interpreter is built. The platform registers board functions here (use ag_adddoc to add help text) */
     void (*setup_script)(ag_Agent *A, sal_State *S, void *ud);

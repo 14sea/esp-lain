@@ -10,8 +10,9 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.12. Tested on two board types. |
-| Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory and channels for DMA, facts about the chip, TCP, files. |
+| Board firmware (`firmware/agent`) | Version 0.13. Tested on two board types. |
+| Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory (internal RAM and PSRAM) and channels for DMA, facts about the chip, TCP, files. |
+| Pictures for the model (`see`) | Complete. Tested on the board with frames of the camera. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
 | Memory of the model in flash, reset record | Complete. Tested on the board. |
 | Background tasks | Complete. Tested on the board. |
@@ -44,6 +45,7 @@ The conversation is in RAM only. A reset erases it.
 - The harness stops when the estimated cost gets to the spending cap. The default cap is 2 dollars.
 - A device that is paired through Bluetooth can do all that the USB port can do. Pair only your own devices. The board of the peer link is different: it can send and receive text messages only (refer to "Messages between two boards").
 - For WPA2-Enterprise, the firmware does not examine the certificate of the authentication server.
+- A picture that a script gives to the model with `see` goes to the API provider, as all the conversation does. The camera of the board has no light that shows when a script reads a frame. Tell the persons who can be in front of the camera.
 - Git ignores the `secret/` directory. Do not publish its contents.
 
 WARNING: Do not connect hardware that an incorrect output signal can damage. The firmware runs the scripts of the model immediately. There is no approval step.
@@ -190,12 +192,26 @@ The platform can also give the model text in the middle of a turn:
 |---|---|
 | `help([name])` | Gives the descriptions of all the functions that are not in the standard libraries, or of one function or one group. |
 | `millis()`, `sleep(ms)` | Time. The background tasks that are due run during `sleep`. |
+| `see(data)` | Gives the model a picture: `data` is a string with the bytes of a JPEG, PNG or GIF file. Refer to "Pictures for the model". |
 | `ctx.list()`, `ctx.get(i [, limit])`, `ctx.count()`, `ctx.stats()` | Show the stored conversation. `ctx.get` cuts the text at `limit` bytes (default 2000). |
 | `ctx.drop(i [, j])` | Deletes message `i`, or messages `i` to `j`. The harness does not accept a deletion that makes the conversation invalid. |
 | `ctx.compact(summary)` | Replaces the full conversation with a summary when the script ends. |
 | `task.every(ms, fn [, name [, limit_ms]])` | Registers a periodic background task. |
 | `task.after(ms, fn [, name [, limit_ms]])` | Registers a background task that runs one time. |
 | `task.stop(id or name)`, `task.list()`, `task.log([clear])` | Stop a task, show the tasks, show the output of the tasks. |
+
+### Pictures for the model
+
+The result of the tool is text. A script can add pictures to it: `see(data)` puts the bytes of one picture file into the result as an image block, after the text. The text gets one line for each picture, for example `[picture 1: JPEG, 320 x 240 pixels, 6307 bytes]`. The usual source is a camera driver that a script made: the firmware has no camera function, and `see` does not know where the bytes come from.
+
+- The formats are JPEG, PNG and GIF. The harness examines the start of the data, and for JPEG also the end marker, before it accepts the picture. A camera frame that is not complete causes an error in the script, and the conversation does not change.
+- A script can give 4 pictures. One picture can have 256 KB (`image_limit` in `ag_Config`).
+- The cost of a picture is approximately width x height / 784 input tokens: 108 tokens for 320 x 240, 414 for 640 x 480, 2494 for 1600 x 1200.
+- A picture stays in the conversation. All its bytes go to the API again with each request (as base64, thus a third more than the size of the file). The harness does not remove old pictures. The model removes them with `ctx.drop` or `ctx.compact`. A compaction keeps the text of a result and not its pictures.
+- If the API refuses a request (HTTP 400 or 413) and the newest message has pictures, the harness replaces these pictures with a line of text that gives the cause, and sends the request one more time. Without this, a picture that the API cannot read stays in the conversation, and each subsequent request fails.
+- `see` operates only in a script that the model runs in a turn. It does not operate in a background task, in a boot script or in a `/run` script.
+- `see` gives an error for a model of a provider that does not take pictures (DeepSeek).
+- The person does not see the pictures. A script can write the same bytes to a file (`fs.write`), and `tools/files.py` copies the file to the computer.
 
 ### Background tasks
 
@@ -258,7 +274,7 @@ The name of the model selects the API host, the path and the prices for the cost
 | `pwm` | `start`, `stop` (10 Hz to 40 MHz; also the clock for an external device) |
 | `ws2812` | `write` |
 | `reg` | `read`, `write` (the peripheral registers of the chip) |
-| `dma` | `alloc`, `free`, `read`, `write`, `read32`, `write32` (memory that DMA can use), `claim`, `release` (a GDMA channel), `info` |
+| `dma` | `alloc`, `free`, `read`, `write`, `read32`, `write32` (memory that DMA can use, in internal RAM or in PSRAM), `claim`, `release` (a GDMA channel), `info` |
 | `chip` | `info` (facts about the chip for a script that uses `reg`) |
 | `tcp` | `connect`, `send`, `recv`, `close` (no TLS) |
 | `peer` | `send`, `recv`, `info` (text messages to a second esp-lain board) |
@@ -272,8 +288,9 @@ The name of the model selects the API host, the path and the prices for the cost
 - GPIO 19 and 20 (USB) and GPIO 22 to 37 are not available. The chip has no GPIO 22 to 25, and GPIO 26 to 37 connect the flash and the PSRAM.
 - `reg.write` does not accept the eFuse registers, because a write to eFuse is permanent. It also does not accept the SPI0 and SPI1 registers. The registers of the USB serial port are not available. These blocks prevent accidents only: other registers (for example DMA) can get to the same hardware.
 - Approximately each 50 ms, the firmware stops a script for one tick (10 ms). Thus other tasks can run. This also occurs between `sys.delay_us` waits.
-- The firmware has no camera driver. The model can write one with `i2c`, `pwm` and `reg`.
-- The firmware has no driver for I2S, SPI, UART, pulse counters or the camera interface. A script can operate these peripherals with `reg`. Some of them move their data with DMA only. For these, `dma.alloc` gives memory with an address, for the descriptors and the data, and `dma.claim` gives a GDMA channel that the firmware does not use (TLS uses GDMA channels too). The `dma` functions read and write only the memory from `dma.alloc`. All the blocks together can have approximately 25 KB, because 36 KB of internal RAM stay free for the network. A block stays until a script frees it or the board resets.
+- The firmware has no camera driver. A script can read JPEG frames of the OV2640 camera with `i2c`, `reg` and `dma` (refer to "Test results on the board", firmware 0.13), and `see` gives a frame to the model.
+- The firmware has no driver for I2S, SPI, UART, pulse counters or the camera interface. A script can operate these peripherals with `reg`. Some of them move their data with DMA only. For these, `dma.alloc` gives memory with an address, for the descriptors and the data, and `dma.claim` gives a GDMA channel that the firmware does not use (TLS uses GDMA channels too). The `dma` functions read and write only the memory from `dma.alloc`. All the blocks in internal RAM together can have approximately 20 KB (less while Wi-Fi operates), because 36 KB of internal RAM stay free for the network. `dma.alloc(bytes, "psram")` gives a block in PSRAM (a maximum of 1 MB) for data that is larger, for example one camera frame. GDMA moves data to and from PSRAM in pieces of 16 bytes, thus the size of each buffer in a descriptor must be a multiple of 16. The descriptors must be in internal RAM. The CPU reads PSRAM through a cache and GDMA does not: the `dma` functions keep the cache and the memory the same, and a script does not have to know about the cache. A block and a channel stay until a script frees them or the board resets. They also go when the script state starts again (`/set`, `/forget`): the variables that held their addresses are gone then. Before firmware 0.13 they stayed, and an old channel that was connected to a peripheral took the data that a new channel for the same peripheral had to get.
+- `chip.info("lcd_cam")` also gives the bits of the control registers of the camera interface. For the other peripherals, the bit fields of the registers are not included.
 - `chip.info(name)` gives the numbers that a script needs to operate a peripheral with `reg`: the address of the registers, the clock bit and the reset bit, the signal numbers for the GPIO matrix, and the GDMA peripheral number. `chip.info("pins")` tells how to connect a signal to a pin. `chip.info("gdma")` gives the registers of a GDMA channel and the format of a descriptor. `chip.info()` gives the list of names (16 peripherals). The numbers come from the macros of the ESP-IDF headers. The bit fields of the registers of a peripheral are not included. Without these facts the model used incorrect numbers from its memory, and an incorrect number gives no error.
 
 WARNING: Be careful with `reg`. An incorrect address or value can cause a reset. A DMA transfer with an incorrect descriptor can write to all RAM.
@@ -369,6 +386,7 @@ The Bluetooth stack uses internal RAM, which is small on this board. The configu
 | Firmware 0.11, idle | 62.1 KB |
 | Firmware 0.12 (scanner, central role, two connections), idle | 59.3 KB |
 | Firmware 0.12, console connection and peer link up, idle | 58.7 KB |
+| Firmware 0.13, idle | 58.7 KB |
 
 ### The bridge
 
@@ -707,6 +725,21 @@ Peer link (firmware 0.12, 2026-12-10). The two boards were on the same USB hub. 
 
 Not tested for the peer link: a console device that writes to the peer service, a full key store, `/ble off` while the peer link is on, the distance and the speed, the effect on Wi-Fi while the caller looks for the listener.
 
+Camera frames and pictures for the model (firmware 0.13, 2026-12-10, the Freenove board with its OV2640 camera). The camera script is a test script of our own with 150 lines. It uses `i2c` for the sensor registers, `reg` for the camera interface (LCD_CAM), its clock output and the GPIO matrix, and `dma` for one GDMA channel and its buffers. The sensor gives JPEG data. The clock to the camera was 10 MHz.
+
+| Item | Result |
+|---|---|
+| One frame into 5 buffers in internal RAM (20 KB): 320 x 240, 400 x 296, 640 x 480 | Satisfactory. 6 KB, 9 KB and 15 KB for a view with few details; 50 to 160 ms for one frame. Each file started with the JPEG start marker and ended with the end marker. |
+| One frame into a block in PSRAM (40 buffers of 4080 bytes): 800 x 600, 1600 x 1200 | Satisfactory. 21 to 23 KB and 64 to 72 KB; 150 to 330 ms. A program on the computer read the size of the picture from the files, and a person looked at the pictures. |
+| 20 frames one after the other, with different waits between them | Satisfactory. The data after the start bit of the interface always began with the start of a frame. |
+| Free internal RAM while the script holds a 163 KB block in PSRAM | 57.0 KB (58.7 KB without the script). The descriptors use 480 bytes. |
+| `see` in a `/run` script | Satisfactory. An error, as designed. |
+| With the real API: the model takes a 320 x 240 frame and a 640 x 480 frame with the test script and tells what it sees (first run, 13 requests, 0.34 dollars) | Satisfactory. The description was correct (a wall, a window that is open, a curtain, branches of a tree, a person who moved into the view for the second picture). But the first frames stopped after 4080 bytes: a GDMA channel from an earlier `/run` script was still connected to the camera interface and took the data. The model found the cause in 9 requests and released the old channel. This is corrected: the firmware gives back all channels and blocks when the script state starts again. |
+| The same task after the correction, with a 1600 x 1200 frame as the second picture (7 requests, 0.10 dollars) | Satisfactory. The first picture came with the first script. The request with the large picture (64 KB, 85 KB as base64) took 5.3 seconds, and the request after it 3.9 seconds. The large picture increased the input by approximately 3000 tokens. |
+| The model makes the I2S drivers again in a new conversation, now with `chip.info` (the board with the microphone, the same start files as on 2026-12-08) | Not complete. The model read `chip.info` for the pins, GDMA, I2S0 and I2S1 in request 3, before the first write to a register, and the microphone gave correct data with the first script that used it (request 5, 0.41 dollars; on 2026-12-08 the first 11 requests and 0.51 dollars gave no result). The owner removed the power in request 12 (0.62 dollars), because the speaker made a sound all the time. Probable cause, not examined: the model started with the microphone, and while the clocks of the microphone ran, nothing drove the three pins of the amplifier. The speaker driver was not made in this run. |
+
+Not tested for the pictures: a PNG or GIF file with the real API; a picture that the real API refuses (the host test has this case); the largest size (256 KB); a model that makes the camera driver itself. Not tested for the memory in PSRAM: a transfer from a block in PSRAM to a peripheral (only the direction from the camera to the memory was tested).
+
 Partition table, watchdog, DMA and facts about the chip (firmware 0.9):
 
 | Item | Result |
@@ -743,7 +776,9 @@ The DeepSeek cost is the estimate with the peak prices. The tasks are short and 
 - A background task starts on a time only. There is no start on a GPIO event.
 - The firmware has no camera driver and no microSD driver.
 - A script cannot use interrupts. It reads the status bits of a peripheral again and again.
-- The memory for DMA is internal RAM only, approximately 25 KB in total. Thus one recording of sound (16 kHz, 16 bits, one channel) can have approximately 0.8 seconds.
+- The memory for DMA in internal RAM is approximately 20 KB in total. A block in PSRAM can have 1 MB (since firmware 0.13).
+- The person does not see the pictures that the model gets with `see`.
+- A script gets one camera frame at a time: it has no interrupts, so it cannot read a stream of frames.
 - A message that you send during a turn does not stop a script that runs. The model gets it when the script ends.
 - The task watchdog does not reset a board whose agent task waits for something that never comes.
 - The `tcp` functions for scripts have no TLS.
@@ -763,7 +798,7 @@ We did not test these items:
 - The behavior with a very slow radio link.
 - The stop of the bridge after three failures with stored keys.
 - A reset by the task watchdog.
-- The model with `chip.info`: we tested the function with a script of our own, not in a conversation.
+- The model with `chip.info` for a full task: the one conversation that used it was stopped before its end (refer to the test results of firmware 0.13).
 - The partition table of firmware 0.9 with the boot loader of firmware 0.8.
 
 ## Directories

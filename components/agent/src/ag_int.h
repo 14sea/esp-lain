@@ -37,6 +37,7 @@ void agb_puts(ag_Buf *b, const char *s);
 void agb_putc(ag_Buf *b, char c);
 void agb_printf(ag_Buf *b, const char *fmt, ...);   /* At most 255 bytes per call */
 void agb_putjstr(ag_Buf *b, const char *s, size_t n);   /* Quoted JSON string; invalid UTF-8 becomes U+FFFD */
+void agb_putb64(ag_Buf *b, const void *data, size_t n);  /* Base64 with padding, no line breaks */
 char *agb_detach(ag_Buf *b, size_t *len, size_t *cap);  /* Hand over the memory; free it later by cap; returns NULL on oom */
 
 void *ag_realloc(ag_Agent *A, void *p, size_t osize, size_t nsize);
@@ -63,6 +64,7 @@ const char *agj_next(const char *elem, const char *end);            /* Next elem
 /* ---- Context (conversation record) ---- */
 #define MSG_TOOL_USE 1u         /* The assistant message contains tool_use */
 #define MSG_TOOL_RESULT 2u      /* The user message contains tool_result */
+#define MSG_PICTURE 4u          /* The user message contains an image block that no answer of the API confirmed yet */
 
 typedef struct ag_Msg {
     char role;                  /* 'u' or 'a' */
@@ -78,6 +80,11 @@ void agc_remove_thinking(ag_Agent *A, int msg, int blk);
 void agc_pop(ag_Agent *A);                     /* Delete the last one */
 /* Delete messages a..b (count from 1). If the rules are broken, return a description; on success, return NULL */
 const char *agc_drop(ag_Agent *A, int a, int b);
+/* Replace each image block in the script results of message msg (counts from 0) with a text block that says why.
+ * Returns the number of pictures that were removed, or -1 if there was not enough memory (the message is not changed). */
+int agc_strip_pictures(ag_Agent *A, int msg, const char *why);
+/* Appends the text of the content of a tool_result: a string, or an array of text and image blocks */
+int ag_result_text(ag_Buf *out, const char *v, const char *ve);    /* returns the number of pictures */
 
 /* ---- HTTP + SSE ---- */
 typedef struct ag_Http {
@@ -116,6 +123,7 @@ typedef struct ag_Reply {
     int ndrops;
     char err[256];              /* Not empty = this request failed */
     int retryable;
+    int http_status;            /* The status code of the response; 0 = there was none */
 } ag_Reply;
 
 /* Send one request (no retry). Returns 0 = got a complete answer */
@@ -124,8 +132,10 @@ int ag_api_request(ag_Agent *A, ag_Reply *r);
 /* ---- Script tool ---- */
 int ag_script_open(ag_Agent *A);
 void ag_script_close(ag_Agent *A);
-/* Run a script and append the result (truncated) to out. Returns 1 = script error or limit exceeded */
+/* Run a script and append the result (truncated) to out. Returns 1 = script error or limit exceeded.
+ * The pictures that the script gave with see() are then in A->pics (A->npics of them); the caller frees A->pics. */
 int ag_script_run(ag_Agent *A, const char *code, size_t len, int timeout_ms, ag_Buf *out);
+#define AG_PICS_MAX 4           /* pictures in the result of one script */
 
 /* ---- Background tasks (ag_task.c) ---- */
 typedef struct ag_Task {
@@ -167,6 +177,11 @@ struct ag_Agent {
     size_t out_dropped;         /* Bytes dropped because they exceeded the kept amount */
     int64_t deadline;           /* Deadline of the current script (now_ms) */
     int aborted;                /* The user asked to interrupt */
+    ag_Buf pics;                /* Image blocks (JSON, each one after a comma) of the script of the run tool that runs now */
+    ag_Buf pic_lines;           /* One text line for each of them */
+    int npics;
+    int pics_on;                /* A script of the run tool runs now: see() operates */
+    int pics_model;             /* The model takes pictures */
     char *compact;              /* Summary given when the script asks for compaction; non-NULL = compact after this round of tools ends */
     size_t compact_len;
 

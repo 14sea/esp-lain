@@ -354,6 +354,7 @@ int ag_api_request(ag_Agent *A, ag_Reply *r)
     rc = ag_http_post(A, &h, A->cfg.api_path, emit_request, NULL, on_body, &st, err, sizeof err);
     if (rc == 0 && h.status == 200 && !st.done && !r->err[0])
         ag_sse_flush(&st.sse);          /* the last event can come without a line end */
+    r->http_status = h.status;
     if (h.status && h.status != 200) {
         api_error(r, h.status, st.errbody.p ? st.errbody.p : "", st.errbody.p ? st.errbody.p + st.errbody.len : "");
         if (h.retry_after > 0 && r->retryable)      /* only for a status that permits a new try (not 400, 401...) */

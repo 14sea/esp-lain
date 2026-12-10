@@ -627,7 +627,7 @@ static void test_session(void)
     memcpy(copy, s1, n1);
     copy[n1] = 0;
     CHECK(strstr(copy, "Device: test rig.\\n\\nYou have one tool") != NULL);
-    CHECK(strstr(copy, "for the first time:\\nhelp([name]), millis(), sleep(ms)\\nctx.list(), ctx.get(i [, limit]), ctx.count(), ") != NULL);
+    CHECK(strstr(copy, "for the first time:\\nhelp([name]), millis(), sleep(ms), see(data)\\nctx.list(), ctx.get(i [, limit]), ctx.count(), ") != NULL);
     CHECK(strstr(copy, "ctx.stats()\\ntask.every(ms, fn [, name [, limit_ms]]), task.after(") != NULL);
     CHECK(strstr(copy, "task.log([clear])\\n\\nBackground tasks: ") != NULL);
     {
@@ -1708,6 +1708,190 @@ static void test_turn_alloc(void)
     free(r1), free(t1);
 }
 
+/* ---- Pictures in the result of a script (see) ---- */
+static const char PIC_JPEG[] = "\xFF\xD8\xFF\xE0\x00\x04\x4A\x46\xFF\xC0\x00\x0B\x08\x00\xF0\x01\x40\x01\x01\x11\x00\xFF\xDA\x00\x02\x12\x34\xFF\xD9";        /* 320 x 240 */
+static const char PIC_PNG[] = "\x89\x50\x4E\x47\x0D\x0A\x1A\x0A\x00\x00\x00\x0D\x49\x48\x44\x52\x00\x00\x00\x03\x00\x00\x00\x02\x08\x02\x00\x00\x00\x12\x34\x56\x78";         /* 3 x 2 */
+static const char PIC_GIF[] = "\x47\x49\x46\x38\x39\x61\x05\x00\x04\x00\x00\x00\x00\x3B";         /* 5 x 4 */
+#define PIC_JPEG_B64 "/9j/4AAESkb/wAALCADwAUABAREA/9oAAhI0/9k="
+#define PIC_PNG_B64 "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASNFZ4"
+
+/* pic(name): test data for see() */
+static int f_pic(sal_State *S, int nargs)
+{
+    const char *name = sal_checklstring(S, 1, NULL);
+    (void)nargs;
+    if (strcmp(name, "jpeg") == 0)
+        sal_pushlstring(S, PIC_JPEG, sizeof PIC_JPEG - 1);
+    else if (strcmp(name, "png") == 0)
+        sal_pushlstring(S, PIC_PNG, sizeof PIC_PNG - 1);
+    else if (strcmp(name, "gif") == 0)
+        sal_pushlstring(S, PIC_GIF, sizeof PIC_GIF - 1);
+    else if (strcmp(name, "cut") == 0)          /* a frame that lost its end */
+        sal_pushlstring(S, PIC_JPEG, sizeof PIC_JPEG - 3);
+    else if (strcmp(name, "nohead") == 0)       /* start and end only */
+        sal_pushlstring(S, "\xFF\xD8\x00\x00\xFF\xD9", 6);
+    else
+        sal_pushnil(S);
+    return 1;
+}
+
+static int has(const char *m, size_t l, const char *needle)
+{
+    size_t n = strlen(needle), i;
+    for (i = 0; i + n <= l; i++)
+        if (memcmp(m + i, needle, n) == 0)
+            return 1;
+    return 0;
+}
+
+static void test_pictures(void)
+{
+    static const sal_Reg funcs[] = {{"pic", f_pic}, {NULL, NULL}};
+    static const char refused[] = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n"
+                                  "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Could not process image\"}}";
+    ag_Agent *A = (result_limit = 1200, open_agent());
+    char *two = chunked(SSE_RUN("\"{\\\"code\\\": \\\"print('a') see(pic('jpeg')) return see(pic('png'))\\\"}\"", 30), 80);
+    char *bad = chunked(SSE_RUN("\"{\\\"code\\\": \\\"for _, d in ipairs({'hello', pic('cut'), pic('nohead'), ('x'):rep(300000)}) do print(pcall(see, d)) end "
+                                "for i = 1, 5 do print(pcall(see, pic('gif'))) end\\\"}\"", 30), 80);
+    char *one = chunked(SSE_RUN("\"{\\\"code\\\": \\\"return see(pic('jpeg'))\\\"}\"", 30), 80);
+    char *look = chunked(SSE_RUN("\"{\\\"code\\\": \\\"local n = ctx.count() print(ctx.get(n - 1))\\\"}\"", 30), 80);
+    char *compact = chunked(SSE_RUN("\"{\\\"code\\\": \\\"see(pic('jpeg')) ctx.compact('The person asked five things; all of them are done.') return 'bye'\\\"}\"", 30), 80);
+    char *t1 = chunked(SSE_TEXT("one", 10, 2), 80), *t2 = chunked(SSE_TEXT("two", 10, 2), 80), *t3 = chunked(SSE_TEXT("three", 10, 2), 80),
+         *t4 = chunked(SSE_TEXT("four", 10, 2), 80), *t5 = chunked(SSE_TEXT("five", 10, 2), 80);
+    const char *m;
+    char out[200];
+    size_t l, l2;
+    ag_Stats st;
+    ag_Buf b;
+    int i;
+
+    CHECK(A != NULL);
+    sal_register(A->S, NULL, funcs);
+
+    /* base64: each length of the last group, and a length that passes the internal buffer */
+    {
+        static const char *want[] = {"", "QQ==", "QUI=", "QUJD", "QUJDRA==", "QUJDREU="};
+        unsigned char longdata[181];
+        agb_init(&b, A);
+        for (i = 0; i < 6; i++) {
+            agb_reset(&b);
+            agb_putb64(&b, "ABCDE", (size_t)i);
+            CHECK(b.len == strlen(want[i]) && memcmp(b.p ? b.p : "", want[i], b.len) == 0);
+        }
+        for (i = 0; i < 181; i++)
+            longdata[i] = (unsigned char)i;
+        agb_reset(&b);
+        agb_putb64(&b, longdata, sizeof longdata);
+        CHECK(b.len == 244 && memcmp(b.p, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztA==", 244) == 0);
+        agb_free(&b);
+    }
+
+    /* two pictures: the result is an array with the text, which has a line for each picture, and then the image blocks */
+    net_reset(4096);
+    net_add(two);
+    net_add(t1);
+    CHECK(ag_turn(A, "look", 4) == 0 && net.opens == 2);
+    m = messages_of(1, &l);
+    CHECK(has(m, l, "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_x\",\"content\":[{\"type\":\"text\",\"text\":\"a\\n=> 2\\n"
+                    "[picture 1: JPEG, 320 x 240 pixels, 29 bytes]\\n[picture 2: PNG, 3 x 2 pixels, 33 bytes]\"},"
+                    "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"" PIC_JPEG_B64 "\"}},"
+                    "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" PIC_PNG_B64 "\"}}]},"
+                    "{\"type\":\"text\",\"text\":\"[harness] request 1 |"));
+    CHECK(strstr(events, "[picture 2: PNG, 3 x 2 pixels, 33 bytes]>") != NULL);
+
+    /* data that is not a picture, a frame without its end, a file without a frame header, too many bytes, a fifth picture */
+    net_reset(4096);
+    net_add(bad);
+    net_add(t2);
+    CHECK(ag_turn(A, "bad", 3) == 0);
+    m = messages_of(1, &l);
+    CHECK(has(m, l, "false\\trun:1: the data is not a JPEG, PNG or GIF file\\n"));
+    CHECK(has(m, l, "false\\trun:1: the JPEG data does not end with FF D9"));
+    CHECK(has(m, l, "false\\trun:1: the JPEG data is damaged before the start of the picture data\\n"));
+    CHECK(has(m, l, "false\\trun:1: the picture has 300000 bytes; the limit is 262144\\n"));
+    CHECK(has(m, l, "true\\t4\\nfalse\\trun:1: a script can give 4 pictures at most\\n[picture 1: GIF, 5 x 4 pixels, 14 bytes]\\n[picture 2: GIF"));
+    CHECK(count_of(m, "\"media_type\":\"image/gif\"") == 4);
+    /* these pictures are in the later requests too, byte for byte */
+    net_reset(4096);
+    net_add(t3);
+    CHECK(ag_turn(A, "again", 5) == 0);
+    m = messages_of(0, &l);
+    CHECK(count_of(m, "\"type\":\"image\"") == 6);
+
+    /* not in a script that the platform runs */
+    CHECK(ag_script_exec(A, "return see(pic('jpeg'))", 23, "boot/x.lua", 1000, out, sizeof out) == 1);
+    CHECK(strstr(out, "see() operates only in a script that you run in a turn") != NULL);
+
+    /* The API refuses the request with a new picture: the harness takes the picture out, tells the model, and sends the
+     * request again. The older pictures stay. */
+    net_reset(4096);
+    net_add(one);
+    net_add(refused);
+    net_add(look);
+    net_add(t4);
+    CHECK(ag_turn(A, "third", 5) == 0 && net.opens == 4);
+    CHECK(strstr(events, "<STATUS:the API refused the request (HTTP 400 invalid_request_error: Could not process image); 1 picture(s) removed, "
+                         "sending it again>") != NULL);
+    CHECK(strstr(events, "<ERROR") == NULL);
+    m = messages_of(1, &l);
+    CHECK(count_of(m, "\"type\":\"image\"") == 7);
+    m = messages_of(2, &l2);
+    CHECK(count_of(m, "\"type\":\"image\"") == 6);
+    CHECK(has(m, l2, "\"content\":[{\"type\":\"text\",\"text\":\"=> 1\\n[picture 1: JPEG, 320 x 240 pixels, 29 bytes]\"},{\"type\":\"text\",\"text\":"
+                     "\"[harness] A picture was here. The API refused the request with it (HTTP 400 invalid_request_error: Could not process image), "
+                     "so the harness removed it.\"}]},{\"type\":\"text\",\"text\":\"[harness] request"));
+    /* ctx.get gives the text of such a result */
+    m = messages_of(3, &l);
+    CHECK(has(m, l, "user\\t[result] => 1\\n[picture 1: JPEG, 320 x 240 pixels, 29 bytes][harness] A picture was here."));
+    ag_stats(A, &st);
+    CHECK(st.messages == 16);
+
+    /* a request that the API refuses for a different cause is not sent again */
+    net_reset(4096);
+    net_add(refused);
+    CHECK(ag_turn(A, "fourth", 6) < 0 && net.opens == 1);
+    CHECK(strstr(events, "<ERROR:HTTP 400 invalid_request_error: Could not process image>") != NULL);
+
+    /* a compaction keeps the text of the result and says that the picture is gone */
+    net_reset(4096);
+    net_add(compact);
+    net_add(t5);
+    CHECK(ag_turn(A, "fifth", 5) == 0);
+    m = messages_of(1, &l);
+    CHECK(count_of(m, "\"type\":\"image\"") == 0);
+    CHECK(has(m, l, "=> bye\\n[picture 1: JPEG, 320 x 240 pixels, 29 bytes]\\n[harness] The pictures of this result are not kept in a compaction."));
+    ag_close(A);
+
+    /* a model of a provider that takes no pictures */
+    test_model = "deepseek-flash";
+    net.host = "api.deepseek.com";
+    A = open_agent();
+    CHECK(A != NULL);
+    sal_register(A->S, NULL, funcs);
+    free(one);
+    one = chunked(SSE_RUN("\"{\\\"code\\\": \\\"print(pcall(see, pic('jpeg')))\\\"}\"", 30), 80);
+    net_reset(4096);
+    net_add(one);
+    net_add(t1);
+    CHECK(ag_turn(A, "look", 4) == 0);
+    m = messages_of(1, &l);
+    CHECK(has(m, l, "false\\trun:1: this model cannot get pictures") && count_of(m, "\"type\":\"image\"") == 0);
+    ag_close(A);
+    net.host = NULL;
+    test_model = NULL;
+    result_limit = 300;
+    free(two);
+    free(bad);
+    free(one);
+    free(look);
+    free(compact);
+    free(t1);
+    free(t2);
+    free(t3);
+    free(t4);
+    free(t5);
+}
+
 int main(void)
 {
     static const size_t steps[] = {1, 3, 7, 64, 4096};
@@ -1727,6 +1911,7 @@ int main(void)
     test_keep_alive();
     test_open_alloc();
     test_turn_alloc();
+    test_pictures();
     net_reset(1);
     if (failures)
         printf("agent FAILED %d/%d\n", checks - failures, checks);

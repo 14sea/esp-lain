@@ -35,8 +35,8 @@ static const char PROMPT_1[] =
 static const char PROMPT_2[] =
     "\n\n"
     "You have one tool, `run`. It executes a script on the device in an interpreter called sal and returns what the "
-    "script printed, the values it returned, or its error. sal is this project's own implementation of a subset of "
-    "Lua 5.4.\n"
+    "script printed, the values it returned, or its error, and the pictures that the script gave to see(). sal is "
+    "this project's own implementation of a subset of Lua 5.4.\n"
     "- Available: integers and floats, strings, tables, functions and closures, varargs, multiple results, both "
     "kinds of for loop, pcall and error, load, and the string, table and math libraries, with string patterns.\n"
     "- Not available: metatables, coroutines, goto, xpcall, require, and the io, os, debug and utf8 libraries. "
@@ -174,12 +174,13 @@ static int build_sysprompt(ag_Agent *A)
 typedef struct Provider {
     const char *prefix, *host, *path;
     int64_t in, out, cache_read, cache_write;
+    int pictures;       /* the models take image blocks (see() in a script) */
 } Provider;
 
 static const Provider PROVIDERS[] = {
-    {"deepseek-v4-pro", "api.deepseek.com", "/anthropic/v1/messages", 1320, 3960, 44, 1320},
-    {"deepseek-", "api.deepseek.com", "/anthropic/v1/messages", 300, 1200, 6, 300},
-    {"", "api.anthropic.com", "/v1/messages", 4000, 20000, 200, 5000},
+    {"deepseek-v4-pro", "api.deepseek.com", "/anthropic/v1/messages", 1320, 3960, 44, 1320, 0},
+    {"deepseek-", "api.deepseek.com", "/anthropic/v1/messages", 300, 1200, 6, 300, 0},
+    {"", "api.anthropic.com", "/v1/messages", 4000, 20000, 200, 5000, 1},
 };
 
 static const Provider *provider_of(const char *model)
@@ -242,12 +243,17 @@ ag_Agent *ag_open(const ag_Config *cfg)
         A->cfg.script_timeout_max_ms = 600000;
     if (!A->cfg.result_limit)
         A->cfg.result_limit = 6000;
+    if (!A->cfg.image_limit)
+        A->cfg.image_limit = 256 * 1024;
+    A->pics_model = provider_of(A->cfg.model)->pictures;
     agb_init(&A->sysprompt, A);
     agb_init(&A->note, A);
     agb_init(&A->tasklog, A);
     agb_init(&A->tnote, A);
     agb_init(&A->out, A);
     agb_init(&A->tmp, A);
+    agb_init(&A->pics, A);
+    agb_init(&A->pic_lines, A);
     if (!A->cfg.api_key || !A->cfg.transport.open || !A->cfg.transport.write || !A->cfg.transport.read ||
         !A->cfg.transport.close || !A->cfg.now_ms || !A->cfg.sleep_ms || !ident_ok(A->cfg.model) ||
         !ident_ok(A->cfg.effort) || !host_ok(A->cfg.api_host) || !path_ok(A->cfg.api_path))
@@ -431,12 +437,13 @@ static int request(ag_Agent *A, ag_Reply *r)
     }
 }
 
-/* Run each tool_use in content; build the next user message's content from the results. skip_reason not empty: do not run, reply with it */
-static void run_tools(ag_Agent *A, const char *content, size_t content_len, ag_Buf *c, const char *skip_reason)
+/* Run each tool_use in content; build the next user message's content from the results. skip_reason not empty: do not run, reply with it.
+ * Returns the number of pictures in the results. */
+static int run_tools(ag_Agent *A, const char *content, size_t content_len, ag_Buf *c, const char *skip_reason)
 {
     const char *end = content + content_len, *it, *ee, *v, *ve, *t, *te;
     ag_Buf code, res;
-    int first = 1;
+    int first = 1, pics = 0;
     agb_init(&code, A);
     agb_init(&res, A);
     for (it = agj_first(content, end); it; it = agj_next(it, end)) {
@@ -452,6 +459,7 @@ static void run_tools(ag_Agent *A, const char *content, size_t content_len, ag_B
             agj_strn(name, sizeof name, v, ve);
         agb_reset(&code);
         agb_reset(&res);
+        A->npics = 0;
         if (skip_reason) {
             agb_puts(&res, skip_reason);
         } else if (A->aborted) {
@@ -473,7 +481,18 @@ static void run_tools(ag_Agent *A, const char *content, size_t content_len, ag_B
         agb_puts(c, first ? "{\"type\":\"tool_result\",\"tool_use_id\":" : ",{\"type\":\"tool_result\",\"tool_use_id\":");
         agb_putjstr(c, id, strlen(id));
         agb_puts(c, ",\"content\":");
-        agb_putjstr(c, res.p, res.len);
+        if (A->npics) {         /* text first, then the pictures: the text has a line for each one */
+            agb_puts(c, "[{\"type\":\"text\",\"text\":");
+            agb_putjstr(c, res.p, res.len);
+            agb_putc(c, '}');
+            agb_put(c, A->pics.p, A->pics.len);
+            agb_putc(c, ']');
+            pics += A->npics;
+            A->npics = 0;
+        } else {
+            agb_putjstr(c, res.p, res.len);
+        }
+        agb_free(&A->pics);
         if (failed)
             agb_puts(c, ",\"is_error\":true");
         agb_putc(c, '}');
@@ -483,6 +502,7 @@ static void run_tools(ag_Agent *A, const char *content, size_t content_len, ag_B
     }
     agb_free(&code);
     agb_free(&res);
+    return pics;
 }
 
 /* The model asks for compaction: replace the whole conversation with one user message = summary + result of the script just run */
@@ -498,8 +518,8 @@ static int do_compact(ag_Agent *A, const ag_Buf *results)
     for (it = agj_first(results->p, end); it; it = agj_next(it, end)) {
         if (agj_skip(it, end, &ee) < 0)
             break;
-        if (agj_get(it, ee, "content", &v, &ve))
-            agj_str(&text, v, ve);
+        if (agj_get(it, ee, "content", &v, &ve) && ag_result_text(&text, v, ve))
+            agb_puts(&text, "\n[harness] The pictures of this result are not kept in a compaction.");
         agb_putc(&text, '\n');
     }
     ag_realloc(A, A->compact, A->compact_len, 0);
@@ -523,7 +543,7 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
 {
     ag_Buf c;
     ag_Reply r;
-    int was = A->nmsg, tnote, first = 1;
+    int was = A->nmsg, tnote, first = 1, pics = 0;
 
     A->aborted = 0;
     /* Before the sentence is stored: at the cap, each new try would add it to the conversation again. */
@@ -558,7 +578,7 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
         int64_t t0;
         const char *skip = NULL, *content;
         size_t content_len;
-        int has_tools, unsay;
+        int has_tools, unsay, rc;
 
         if (A->st.spent_nusd >= A->cfg.spend_cap_nusd) {
             ag_eventf(A, AG_EV_ERROR, "spending cap reached ($%d.%02d); no more requests", (int)(A->cfg.spend_cap_nusd / 1000000000),
@@ -566,7 +586,22 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
             return -1;
         }
         t0 = A->cfg.now_ms(A->cfg.plat_ud);
-        if (request(A, &r) < 0) {
+        rc = request(A, &r);
+        if (rc < 0 && (r.http_status == 400 || r.http_status == 413) && !A->aborted && A->nmsg &&
+            (A->msgs[A->nmsg - 1].flags & MSG_PICTURE)) {
+            /* The API refused the request, and the last message has pictures that no answer confirmed. A picture that the
+             * API cannot read stays in the conversation, and then each later request fails too. Thus take the new pictures
+             * out, tell the model why, and send the request one more time. */
+            char why[sizeof r.err + 120];
+            int n;
+            snprintf(why, sizeof why, "[harness] A picture was here. The API refused the request with it (%s), so the harness removed it.", r.err);
+            n = agc_strip_pictures(A, A->nmsg - 1, why);
+            if (n > 0) {
+                ag_eventf(A, AG_EV_STATUS, "the API refused the request (%s); %d picture(s) removed, sending it again", r.err, n);
+                rc = request(A, &r);
+            }
+        }
+        if (rc < 0) {
             ag_eventf(A, AG_EV_ERROR, "%s", r.err);
             /* This sentence failed before getting any answer: remove it, so it does not become two sentences when the user says it again */
             /* Only for the first request of the turn: later, a script can have changed the conversation (ctx.compact, ctx.drop),
@@ -580,6 +615,8 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
         unsay = first && strcmp(r.stop_reason, "refusal") == 0 && A->nmsg == was + 1 && A->msgs[was].role == 'u' &&
                 !(A->msgs[was].flags & MSG_TOOL_RESULT);
         first = 0;
+        if (A->nmsg)            /* the API took the pictures of the last message */
+            A->msgs[A->nmsg - 1].flags &= ~MSG_PICTURE;
         if (!unsay) {
             agb_reset(&A->note);        /* delivered: it is in the context now */
             ag_task_note_sent(A);
@@ -633,7 +670,7 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
         agb_init(&c, A);
         agb_putc(&c, '[');
         clear_compact(A);       /* a request from a script that ran outside a turn (/run, boot script) does not count */
-        run_tools(A, content, content_len, &c, skip);
+        pics = run_tools(A, content, content_len, &c, skip);
         if (A->compact && !c.oom) {
             agb_putc(&c, ']');
             if (do_compact(A, &c) < 0) {
@@ -650,7 +687,7 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
                 put_more(A, &c);
             put_meter(A, &c);
             agb_putc(&c, ']');
-            if (agc_append(A, 'u', MSG_TOOL_RESULT, &c) < 0) {
+            if (agc_append(A, 'u', MSG_TOOL_RESULT | (pics ? MSG_PICTURE : 0), &c) < 0) {
                 clear_compact(A);
                 drop_open_calls(A);
                 ag_eventf(A, AG_EV_ERROR, "out of memory");

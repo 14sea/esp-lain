@@ -41,7 +41,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.12"
+#define VERSION "0.13"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -283,6 +283,8 @@ static const char PLATFORM[] =
     "the ones that move data with DMA through reg together with the dma functions. chip.info gives the numbers "
     "that such a script needs (register addresses, clock and reset bits, signal numbers for the pins, GDMA): read "
     "them there, because a number from memory can be incorrect, and an incorrect one gives no error. "
+    "You can look at a picture: a script gives it to you with see(data), for example one JPEG frame that a camera "
+    "driver read. Data buffers for DMA can be in PSRAM, so a frame can be larger than the internal RAM permits. "
     "The interpreter has 2 MB of memory. Files written with fs.write stay in "
     "flash (4 MB) after a reset, and files named boot/<name>.lua run at every start, so this is where drivers and "
     "tools that should stay belong; nothing else survives a reset. Background tasks are in RAM too: a boot script "

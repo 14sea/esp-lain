@@ -145,3 +145,86 @@ const char *agc_drop(ag_Agent *A, int a, int b)
     A->nmsg -= b - a + 1;
     return NULL;
 }
+
+int ag_result_text(ag_Buf *out, const char *v, const char *ve)
+{
+    const char *it, *ee, *t, *te, *x, *xe;
+    int pics = 0;
+    if (v >= ve || *v != '[') {
+        agj_str(out, v, ve);
+        return 0;
+    }
+    for (it = agj_first(v, ve); it; it = agj_next(it, ve)) {
+        if (agj_skip(it, ve, &ee) < 0 || !agj_get(it, ee, "type", &t, &te))
+            break;
+        if (!agj_streq(t, te, "text"))
+            pics++;             /* the text block before it has a line for each picture */
+        else if (agj_get(it, ee, "text", &x, &xe))
+            agj_str(out, x, xe);
+    }
+    return pics;
+}
+
+int agc_strip_pictures(ag_Agent *A, int msg, const char *why)
+{
+    ag_Msg *m;
+    ag_Buf j;
+    const char *end, *it, *ee, *t, *te, *v, *ve, *in, *ie;
+    int n = 0, first = 1;
+    if (msg < 0 || msg >= A->nmsg)
+        return 0;
+    m = &A->msgs[msg];
+    end = m->json + m->len;
+    agb_init(&j, A);
+    agb_putc(&j, '[');
+    for (it = agj_first(m->json, end); it; it = agj_next(it, end)) {
+        if (agj_skip(it, end, &ee) < 0)
+            break;
+        if (!first)
+            agb_putc(&j, ',');
+        first = 0;
+        if (agj_get(it, ee, "type", &t, &te) && agj_streq(t, te, "tool_result") && agj_get(it, ee, "content", &v, &ve) && *v == '[') {
+            int f2 = 1;
+            agb_put(&j, it, (size_t)(v - it));
+            agb_putc(&j, '[');
+            for (in = agj_first(v, ve); in; in = agj_next(in, ve)) {
+                if (agj_skip(in, ve, &ie) < 0)
+                    break;
+                if (!f2)
+                    agb_putc(&j, ',');
+                f2 = 0;
+                if (agj_get(in, ie, "type", &t, &te) && agj_streq(t, te, "image")) {
+                    agb_puts(&j, "{\"type\":\"text\",\"text\":");
+                    agb_putjstr(&j, why, strlen(why));
+                    agb_putc(&j, '}');
+                    n++;
+                } else {
+                    agb_put(&j, in, (size_t)(ie - in));
+                }
+            }
+            agb_putc(&j, ']');
+            agb_put(&j, ve, (size_t)(ee - ve));
+        } else {
+            agb_put(&j, it, (size_t)(ee - it));
+        }
+    }
+    agb_putc(&j, ']');
+    if (!n || j.oom) {
+        int oom = j.oom;
+        agb_free(&j);
+        return oom ? -1 : 0;
+    }
+    {
+        size_t nlen, ncap;
+        char *nj = agb_detach(&j, &nlen, &ncap);
+        if (!nj)
+            return -1;
+        A->ctx_bytes = A->ctx_bytes - m->len + nlen;
+        ag_realloc(A, m->json, m->cap, 0);
+        m->json = nj;
+        m->len = nlen;
+        m->cap = ncap;
+    }
+    m->flags &= ~MSG_PICTURE;
+    return n;
+}
