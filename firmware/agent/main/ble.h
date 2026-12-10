@@ -16,3 +16,7 @@ bool ble_event(char *buf, size_t cap);
 void ble_info(char *buf, size_t cap);   /* "ble=up ble_itvl=50 bonds=1 ..." for the status line */
 int ble_forget(void);                   /* deletes all pairings and closes the connection; returns how many there were */
 void ble_allow_pairing(void);           /* after too many failed pairings, new ones are refused until this call */
+
+/* peer.c: the data link between two esp-lain boards */
+void peer_command(int argc, char **argv, bool from_ble, char *reply, size_t rcap);     /* "/peer ..." without the first word */
+void peer_info(char *buf, size_t cap);  /* "peer=up" for the status line */

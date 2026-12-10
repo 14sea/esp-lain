@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "net.c" "board.c" "store.c" "periph.c" "dma.c" "chip.c" "sock.c" "ble.c"
+idf_component_register(SRCS "main.c" "net.c" "board.c" "store.c" "periph.c" "dma.c" "chip.c" "sock.c" "ble.c" "peer.c"
                        INCLUDE_DIRS "."
                        REQUIRES sal agent esp_wifi esp_netif esp_event nvs_flash esp-tls mbedtls wpa_supplicant
                                 esp_timer driver esp_driver_usb_serial_jtag esp_driver_gpio esp_driver_i2c

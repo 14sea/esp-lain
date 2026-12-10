@@ -12,7 +12,9 @@
  *   - After PAIR_FAIL_MAX failed pairings, new pairings are refused until /ble pair is sent on the USB console.
  *   - A device that is already paired cannot pair again (somebody could use its address to delete the pairing).
  *     Send /ble forget first.
- *   - A connection that is not authenticated within AUTH_MS is closed. There is one connection at a time.
+ *   - A connection that is not authenticated within AUTH_MS is closed. There is one connection at a time for this
+ *     service. A second connection is possible for the peer link (peer.c): the board on that connection cannot
+ *     use this service, and a device of this service cannot use that one.
  *
  * Wi-Fi and Bluetooth share one radio. A fast connection interval (7.5 to 15 ms) leaves almost no time for Wi-Fi
  * (measured in an earlier project), so the board asks for 50 to 100 ms again and again until the other side agrees,
@@ -39,6 +41,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "ble.h"
+#include "ble_int.h"
 
 void ble_store_config_init(void);
 
@@ -73,10 +76,11 @@ static esp_timer_handle_t s_auth_timer, s_sec_timer, s_itvl_timer;
 
 static void advertise(void);
 
-static void event(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void event(const char *fmt, ...)
+#define EVENT_LEN 144
+#define event ble_note
+void ble_note(const char *fmt, ...)
 {
-    char line[96];
+    char line[EVENT_LEN];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
@@ -86,7 +90,7 @@ static void event(const char *fmt, ...)
 
 bool ble_event(char *buf, size_t cap)
 {
-    char line[96];
+    char line[EVENT_LEN];
     if (!s_events || xQueueReceive(s_events, line, 0) != pdTRUE)
         return false;
     snprintf(buf, cap, "%s", line);
@@ -254,6 +258,7 @@ static void itvl_keeper(struct ble_npl_event *ev)
 {
     struct ble_gap_upd_params p = {.itvl_min = ITVL_SLOW_MIN, .itvl_max = ITVL_SLOW_MAX, .latency = 0, .supervision_timeout = 400};
     (void)ev;
+    peer_tick();
     if (s_conn == BLE_HS_CONN_HANDLE_NONE || !s_secure || s_itvl >= ITVL_TOO_FAST)
         return;
     ble_gap_update_params(s_conn, &p);
@@ -262,11 +267,25 @@ static void itvl_keeper(struct ble_npl_event *ev)
 static int gap_event(struct ble_gap_event *ev, void *arg)
 {
     struct ble_gap_conn_desc d;
+    int rc = 0;
     (void)arg;
+    if (peer_listener_event(ev, &rc))       /* the connection of the peer link, when this board is its listener */
+        return rc;
     switch (ev->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (ev->connect.status != 0) {
             advertise();
+            return 0;
+        }
+        if (peer_claim(ev->connect.conn_handle)) {
+            advertise();
+            return 0;
+        }
+        /* There is one console connection. The board of the peer link never gets it: its keys must not give it the
+         * rights of this service. */
+        if (s_off || s_conn != BLE_HS_CONN_HANDLE_NONE ||
+            (ble_gap_conn_find(ev->connect.conn_handle, &d) == 0 && peer_is_addr(&d.peer_id_addr))) {
+            ble_gap_terminate(ev->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
             return 0;
         }
         s_conn = ev->connect.conn_handle;
@@ -279,9 +298,14 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         esp_timer_start_once(s_auth_timer, (uint64_t)AUTH_MS * 1000);
         esp_timer_stop(s_sec_timer);
         esp_timer_start_once(s_sec_timer, 2000000);
+        advertise();        /* the peer link perhaps waits for its connection */
         return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
+        if (ev->disconnect.conn.conn_handle != s_conn) {       /* a connection that was refused above */
+            advertise();
+            return 0;
+        }
         s_last_reason = ev->disconnect.reason;
         if (s_pairing && !s_secure)     /* the other side gave up or the pairing timed out */
             s_pair_fail++;
@@ -295,8 +319,12 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
     case BLE_GAP_EVENT_ENC_CHANGE:
         /* key_size: the two sides agree on the key length without protection, so an attacker between them
          * could ask for a short key. Accept the full length only. */
+        if (ev->enc_change.conn_handle != s_conn)
+            return 0;
+        /* The address is examined again here: before the encryption, a device can show a different address. */
         if (ev->enc_change.status == 0 && ble_gap_conn_find(ev->enc_change.conn_handle, &d) == 0 &&
-            d.sec_state.encrypted && d.sec_state.authenticated && d.sec_state.key_size == 16) {
+            d.sec_state.encrypted && d.sec_state.authenticated && d.sec_state.key_size == 16 &&
+            !peer_is_addr(&d.peer_id_addr)) {
             const uint8_t *a = d.peer_id_addr.val;
             if (s_pairing)
                 s_pair_fail = 0;
@@ -309,13 +337,16 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
                 s_pairing = false;
                 event("bluetooth: pairing failed (%d of %d tries)", s_pair_fail, PAIR_FAIL_MAX);
             }
+            ble_drop_weak_keys(ev->enc_change.conn_handle);
             ble_gap_terminate(ev->enc_change.conn_handle, BLE_ERR_AUTH_FAIL);
         }
         return 0;
 
     case BLE_GAP_EVENT_PASSKEY_ACTION: {
         struct ble_sm_io io = {.action = ev->passkey.params.action};
-        if (s_pair_fail >= PAIR_FAIL_MAX) {
+        if (ev->passkey.conn_handle != s_conn) {
+            ble_gap_terminate(ev->passkey.conn_handle, BLE_ERR_AUTH_FAIL);
+        } else if (s_pair_fail >= PAIR_FAIL_MAX) {
             event("bluetooth: too many failed pairings; send /ble pair here to allow a new one");
             ble_gap_terminate(ev->passkey.conn_handle, BLE_ERR_AUTH_FAIL);
         } else if (io.action == BLE_SM_IOACT_DISP) {
@@ -335,16 +366,17 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         return BLE_GAP_REPEAT_PAIRING_IGNORE;
 
     case BLE_GAP_EVENT_SUBSCRIBE:
-        if (ev->subscribe.attr_handle == s_tx_handle)
+        if (ev->subscribe.conn_handle == s_conn && ev->subscribe.attr_handle == s_tx_handle)
             s_subscribed = ev->subscribe.cur_notify;
         return 0;
 
     case BLE_GAP_EVENT_MTU:
-        s_mtu = ev->mtu.value;
+        if (ev->mtu.conn_handle == s_conn)
+            s_mtu = ev->mtu.value;
         return 0;
 
     case BLE_GAP_EVENT_CONN_UPDATE:
-        if (ble_gap_conn_find(ev->conn_update.conn_handle, &d) == 0)
+        if (ev->conn_update.conn_handle == s_conn && ble_gap_conn_find(ev->conn_update.conn_handle, &d) == 0)
             s_itvl = d.conn_itvl;
         return 0;
 
@@ -357,11 +389,18 @@ static void advertise(void)
 {
     struct ble_hs_adv_fields f = {0}, rsp = {0};
     struct ble_gap_adv_params p = {0};
-    if (s_off || !s_synced || s_conn != BLE_HS_CONN_HANDLE_NONE)
+    bool console = !s_off && s_conn == BLE_HS_CONN_HANDLE_NONE;
+    int peer = peer_wants_adv();
+    if (!s_synced)
         return;
-    /* 31 bytes: flags (3), the service (18) and a short name (10). The full name is in the scan response. */
+    ble_gap_adv_stop();         /* what is wanted can be different from what runs */
+    if (!console && !peer)
+        return;
+    /* 31 bytes: flags (3), the service (18) and a short name (10). The full name is in the scan response.
+     * There is room for one service. A device of the console looks for the console service. The other board
+     * of the peer link looks for the peer service only during a pairing; later it knows the address. */
     f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    f.uuids128 = &s_svc_uuid;
+    f.uuids128 = peer == 2 || !console ? &peer_svc_uuid : &s_svc_uuid;
     f.num_uuids128 = 1;
     f.uuids128_is_complete = 1;
     f.name = (const uint8_t *)s_short;
@@ -377,6 +416,58 @@ static void advertise(void)
     p.disc_mode = BLE_GAP_DISC_MODE_GEN;
     p.itvl_min = p.itvl_max = ADV_ITVL;
     ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &p, gap_event, NULL);
+}
+
+/* Two devices that cannot show and type a code (or a device that says so) pair without a code. The stack then
+ * stores keys, and only after that this firmware sees the result and closes the connection. The keys give no
+ * rights, but they use one of the few places in the key store, and the device counts as paired: it could not do
+ * a correct pairing later. So they are deleted at once. */
+void ble_drop_weak_keys(uint16_t conn)
+{
+    struct ble_gap_conn_desc d;
+    if (ble_gap_conn_find(conn, &d) == 0 && d.sec_state.encrypted && (!d.sec_state.authenticated || d.sec_state.key_size != 16))
+        ble_store_util_delete_peer(&d.peer_id_addr);
+}
+
+/* When the key store is full, the function of the stack (ble_store_util_status_rr) deletes the oldest pairing to
+ * make room. A device in range could then remove the pairings of the owner with a few pairings without a code.
+ * So a full store refuses new keys, and the owner must make room. */
+static int store_status(struct ble_store_status_event *ev, void *arg)
+{
+    if (ev->event_code == BLE_STORE_EVENT_OVERFLOW && ev->overflow.obj_type != BLE_STORE_OBJ_TYPE_CCCD) {
+        event("bluetooth: the key store is full (%d pairings); send /ble forget or /peer forget before a new pairing",
+              (int)MYNEWT_VAL(BLE_STORE_MAX_BONDS));
+        return BLE_HS_ESTORE_CAP;
+    }
+    return ble_store_util_status_rr(ev, arg);
+}
+
+void ble_advertise(void)
+{
+    advertise();
+}
+
+uint8_t ble_own_addr_type(void)
+{
+    return s_own_addr_type;
+}
+
+bool ble_synced(void)
+{
+    return s_synced;
+}
+
+bool ble_pair_locked(void)
+{
+    return s_pair_fail >= PAIR_FAIL_MAX;
+}
+
+void ble_pair_result(bool ok)
+{
+    if (ok)
+        s_pair_fail = 0;
+    else
+        s_pair_fail++;
 }
 
 static void on_sync(void)
@@ -399,13 +490,9 @@ void ble_enable(bool on)
     s_off = !on;
     if (!s_synced)
         return;
-    if (on) {
-        advertise();
-    } else {
-        ble_gap_adv_stop();
-        if (s_conn != BLE_HS_CONN_HANDLE_NONE)
-            ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
-    }
+    advertise();        /* off: the advertising stops, or it continues for the peer link only */
+    if (!on && s_conn != BLE_HS_CONN_HANDLE_NONE)
+        ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
 }
 
 int ble_forget(void)
@@ -415,6 +502,7 @@ int ble_forget(void)
         return 0;
     ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &n);
     ble_store_clear();
+    peer_bonds_cleared();
     if (s_conn != BLE_HS_CONN_HANDLE_NONE)
         ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
     return n;
@@ -453,7 +541,8 @@ void ble_init(void)
     const esp_timer_create_args_t sa = {.callback = to_host, .arg = &s_ev_sec, .name = "ble_sec"};
     const esp_timer_create_args_t ka = {.callback = to_host, .arg = &s_ev_itvl, .name = "ble_itvl"};
     uint8_t mac[6];
-    s_events = xQueueCreate(6, 96);
+    s_events = xQueueCreate(6, EVENT_LEN);
+    peer_init();
     s_tx = stream(TX_CAP);
     s_rx = stream(RX_CAP);
     if (!s_events || !s_tx || !s_rx || nimble_port_init() != ESP_OK) {
@@ -474,7 +563,7 @@ void ble_init(void)
     snprintf(s_short, sizeof s_short, "%.8s", s_name);
 
     ble_hs_cfg.sync_cb = on_sync;
-    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    ble_hs_cfg.store_status_cb = store_status;
     ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_ONLY;     /* we show a code, the other side types it */
     ble_hs_cfg.sm_bonding = 1;
     ble_hs_cfg.sm_mitm = 1;
@@ -483,7 +572,8 @@ void ble_init(void)
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_svc_gap_init();
     ble_svc_gatt_init();
-    if (ble_gatts_count_cfg(s_svcs) != 0 || ble_gatts_add_svcs(s_svcs) != 0) {
+    if (ble_gatts_count_cfg(s_svcs) != 0 || ble_gatts_add_svcs(s_svcs) != 0 ||
+        ble_gatts_count_cfg(peer_svcs) != 0 || ble_gatts_add_svcs(peer_svcs) != 0) {
         event("bluetooth: cannot register the service");
         return;
     }

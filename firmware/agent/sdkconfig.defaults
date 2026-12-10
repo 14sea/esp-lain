@@ -46,13 +46,14 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
 # Files for scripts: names can have 63 characters
 CONFIG_SPIFFS_OBJ_NAME_LEN=64
 
-# Bluetooth LE for the conversation (ble.c): NimBLE, peripheral only, one connection.
+# Bluetooth LE for the conversation (ble.c) and for the link to a second board (peer.c): NimBLE, two connections.
+# The central role and the scanner are for the peer link only.
 # Pairing: only LE Secure Connections (the old methods are off); the keys of paired devices are kept in NVS.
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
-CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
-CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
-CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
 CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
 CONFIG_BT_NIMBLE_SM_LEGACY=n
 CONFIG_BT_NIMBLE_SM_SC=y
@@ -64,10 +65,11 @@ CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 # Buffers of the Bluetooth host (256 bytes each). The default of 12 is too small when output and input cross.
 CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=32
 # Internal RAM is short (Wi-Fi, TLS and the 64 KB stack of the agent task need it), so the Bluetooth controller is
-# made small: its code runs from flash, and it has no scanner and no central role. Measured on the board: see README.
-CONFIG_BT_CTRL_BLE_MAX_ACT=2
+# made small: its code runs from flash. The scanner and the central role cost approximately 2 KB of internal RAM
+# (measured on the board, see TODO.md, section F). 4 activities: two connections, the advertising, the scanner.
+CONFIG_BT_CTRL_BLE_MAX_ACT=4
 CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y
-CONFIG_BT_CTRL_BLE_MASTER=n
-CONFIG_BT_CTRL_BLE_SCAN=n
+CONFIG_BT_CTRL_BLE_MASTER=y
+CONFIG_BT_CTRL_BLE_SCAN=y
 CONFIG_BT_CTRL_BLE_ADV_REPORT_FLOW_CTRL_SUPP=n
 CONFIG_BT_CTRL_BLE_SCAN_DUPL=n

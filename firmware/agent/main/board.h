@@ -42,6 +42,9 @@ int dma_stop_all(void);         /* stops and resets the channels that scripts ha
 /* sock.c: TCP client connections */
 void sock_setup_script(ag_Agent *A, sal_State *S);
 
+/* peer.c: text messages to a second esp-lain board */
+void peer_setup_script(ag_Agent *A, sal_State *S);
+
 /* main.c: one status line to the console */
 void board_log(const char *fmt, ...);
 

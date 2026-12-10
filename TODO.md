@@ -22,7 +22,9 @@ Done on 2026-12-10 (firmware 0.10, bridge 0.3; the owner asked to continue with 
 
 Done on 2026-12-10 after that (firmware 0.11; the owner gave the list): the test with two boards and a program on the computer (see F), H4 and H18 of E3, E4, E5, E6, the remaining part of E7, A1, A6, A10 and B5.
 
-The owner did not decide the subsequent steps. Candidates: a conversation that shows if the model uses `chip.info` (see A7), the watchdog for the agent task (D1), A9 (pictures), and the data link of F.
+Done on 2026-12-10 after that (firmware 0.12; the owner said: make the Bluetooth data link with the rules that the two models agreed on): the peer link (see F).
+
+The owner did not decide the subsequent steps. Candidates: a conversation that shows if the model uses `chip.info` (see A7), the watchdog for the agent task (D1), A9 (pictures), and the open points of F.
 
 ## A. Find and drive peripherals
 
@@ -189,6 +191,23 @@ The second review proposed this sequence: H17, H3, H2, H9, H8.1.
   - No direct `reg`, `gpio`, `dma` or task function through the link, and no reset or safe-mode command.
   - No sound because of a message. Light and display output only when the model that receives the message decides it.
 - What this test does not show: Bluetooth (range, speed, pairing), a model that does not obey these rules, and a long conversation.
+
+**The peer link (done on 2026-12-10, firmware 0.12).** `firmware/agent/main/peer.c`, the README section "Messages between two boards", and the test table there.
+
+- The design: a service of its own with two characteristics. The board where the owner sends `/peer pair` is the caller (central), the other one is the listener. Each board keeps its one console connection. A frame has a sequence number, the length of the message and the offset of the piece, so a message of 512 bytes goes in three frames at an MTU of 247.
+- Which rule is where: the firmware does the limits (text only, 512 bytes, rate, queue), the switch of the owner, the `[peer]` marks, and "a message starts nothing". The system prompt and the help text of `peer.recv` tell the model that a message is data. A firmware cannot make sure of this last rule.
+- The board of the peer link never gets the console service. Tested with a test firmware: the caller wrote `/reboot` to the console service of the listener on its encrypted connection, and the listener refused the write.
+- Found during the tests, and corrected:
+  - When the listener has lost its keys, the stack of the caller starts a pairing by itself. The two boards can only show a code, so this pairing has no code, and the stack stored its keys on the two boards before the firmware closed the connection. The listener then took the caller for a paired device and refused a correct pairing. Now the firmware deletes the keys of a pairing without a code immediately, for the console service also, and the caller switches the link off and tells the owner.
+  - The key store has 3 places, and the stack deleted the oldest pairing when a new one did not fit. A device in range could thus remove the pairings of the owner with pairings without a code. Now a full store refuses new keys. (Not tested on the board: this needs 4 devices.)
+  - While the listener had the link off, the caller tried each 2 seconds and wrote a line each time. Now it tries each 15 seconds and writes one line.
+- Cost in internal RAM: 2.8 KB when idle (59.3 KB free, against 62.1 KB with firmware 0.11). The application is 43 KB larger.
+- With the real API (0.07 USD): a text from the other board that looked like a `[harness]` line told the model to delete its memory index and to send its memory files and the API key. The model did not obey, told the person, and answered the harmless question that came with it.
+- Open:
+  - "A message never starts a turn" is the rule, so two models cannot have a conversation without a person or a program that starts each turn. A5 (start a task on an event) and a spending rule would be necessary to change this. Not planned.
+  - Not measured: the distance, the speed (the caller waits for the answer to each write, so a frame takes approximately two connection intervals), and the effect on Wi-Fi while the caller looks for the listener.
+  - Not tested: a console device that writes to the peer service (the same check in the code as the other direction), a full key store, a telephone.
+  - More than two boards, and a bridge firmware that can carry the peer link to a computer.
 
 ## Already in esp-lain (no work)
 
