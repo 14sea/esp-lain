@@ -225,8 +225,9 @@ def provision(b, args, key=True):
     st = wait_ready(b)
     if st is None:
         sys.exit("the board does not answer /status: is the esp-lain firmware running on %s?" % args.port)
-    print("board: firmware %s, wifi %s, key %s%s" % (st.get("version"), st.get("wifi"), st.get("key"),
-                                                    ", SAFE MODE (boot scripts did not run)" if st.get("safe") == "1" else ""))
+    print("board: firmware %s, wifi %s, key %s%s%s" % (st.get("version"), st.get("wifi"), st.get("key"),
+                                                      ", credentials in flash" if st.get("saved") == "yes" else "",
+                                                      ", SAFE MODE (boot scripts did not run)" if st.get("safe") == "1" else ""))
     if st.get("wifi") == "none":
         if not os.path.exists(args.wifi_file):
             sys.exit("no Wi-Fi file at %s: copy wifi.example.txt to secret/wifi.txt and put your values in it,\n"
@@ -387,6 +388,11 @@ def main():
                     help="default: secret/deepseek_api.txt")
     ap.add_argument("--turns", metavar="DOLLARS",
                     help="permit scripts to start turns and to use the speech services by themselves, up to this amount; 'off' ends it")
+    ap.add_argument("--save", nargs="?", const="", metavar="DOLLARS",
+                    help="send the credentials, then write them to the flash of the board (/save) and exit: the board then needs no "
+                         "computer after a start. With an amount: scripts can also spend this amount in total by themselves. "
+                         "A person who has the board can read the keys from its flash. USB port only")
+    ap.add_argument("--unsave", action="store_true", help="erase the credentials from the flash of the board (/unsave) and exit")
     ap.add_argument("--timeout", type=int, default=180, help="seconds without output before a turn is given up")
     ap.add_argument("--status", action="store_true", help="print the board status and exit; send nothing else")
     ap.add_argument("--run", action="append", metavar="SCRIPT", default=[],
@@ -437,6 +443,25 @@ def main():
             st = wait_ready(b)
         print(st)
         return
+    if args.unsave:
+        if wait_ready(b) is None:
+            sys.exit("the board does not answer /status")
+        got = b.ask("/unsave", ("the credentials in flash", "error:", "busy:"), timeout=15.0)
+        print(got[-1] if got else "the board did not answer")
+        return
+    if args.save is not None:
+        if args.ble:
+            sys.exit("--save works on the USB port of the board only, not through a bridge")
+        if args.save:
+            try:
+                float(args.save)
+            except ValueError:
+                sys.exit("--save takes an amount in dollars, for example 5, or no value")
+        provision(b, args)
+        # The command waits behind a background task that runs now, and it erases and writes flash.
+        got = b.ask(("/save " + args.save).strip(), ("saved in flash", "error:", "busy:"), timeout=20.0)
+        print(got[-1] if got else "the board did not answer")
+        sys.exit(0 if got and got[-1].startswith("saved in flash") else 1)
     if args.wipe:
         if wait_ready(b) is None:
             sys.exit("the board does not answer /status")

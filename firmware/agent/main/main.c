@@ -1,7 +1,8 @@
 /* esp-lain firmware: the board calls the Claude API (or the DeepSeek API, by the name of the model) by itself and talks to a person over the serial port (native USB port)
  * or over Bluetooth LE (ble.c). Both carry the same lines; output goes to both.
  *
- * WiFi credentials and API key are not in firmware or flash: written over serial after each boot, kept in RAM only, lost on reset.
+ * WiFi credentials and API key are not in the firmware. Usually they are not in flash: written over serial after each boot, kept in RAM
+ * only, lost on reset. /save is the exception that the owner can choose (save.c).
  *   /wifi <hex of ssid> <hex of password>
  *   /eap <ssid> <account> <password>            (all in hex; WPA2-Enterprise, for example eduroam)
  *   /key <API key>
@@ -9,6 +10,10 @@
  *   /set model|effort|cap <value>            (cap: spending limit in US dollars; changing these clears the conversation)
  *   /turns [on [dollars] | off]              (permits scripts to start turns and to use the speech services by themselves,
  *                                             up to this amount from now; default 0.50; off after each reset)
+ *   /save [dollars]                          (writes the credentials and settings that are in RAM to flash; each start loads them.
+ *                                             With an amount: scripts have the permission of /turns on at each start, for this
+ *                                             amount in total. USB port only.)
+ *   /unsave                                  (erases them from flash)
  *   /status  /scan  /stats  /reset  /forget  /stop  /reboot
  *   /halt                                    (removes all background tasks and stops the outputs that scripts started: PWM, output pins, DMA channels;
  *                                             works at any time, also during a turn, and does not end the turn)
@@ -46,7 +51,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.17"
+#define VERSION "0.18"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -106,6 +111,21 @@ static bool s_for_person;
 static bool s_reply_wanted;             /* a sentence from a script went into the turn (or the turns) that run now */
 static bool s_console_joined;           /* a line from the console went into them too */
 static char *s_reply;                   /* the last message of the model in the last turn (REPLY_CAP bytes in PSRAM) */
+
+/* ---- /save: the credentials in flash (save.c), and the money of a board that works alone ----
+ * /save writes the Wi-Fi credentials, the keys and the settings to flash, and the firmware loads them at each start.
+ * /save <dollars> also gives scripts the permission of /turns on at each start. That amount is for all the money that
+ * the board spends from /save on (the model and the speech services, for a person at the console too), and the sum
+ * is kept in flash: a board that restarts again and again cannot spend the amount again and again. When the amount
+ * is used, a start gives scripts no permission, and the owner must send /save <dollars> or /turns on again.
+ * The sum in flash goes up in steps of one cent (see save.c for the number of writes), and it is rounded up, so it is
+ * never less than the real sum at the time of a write. A reset loses at most the cost after the last write. */
+static bool s_saved;                    /* credentials are in flash */
+static int64_t s_saved_amount;          /* nano-USD; 0 = /save without an amount. The fields below: agent task only */
+static int64_t s_saved_used;            /* the sum as it is in flash */
+static int64_t s_acc_real;              /* the real sum */
+static int64_t s_acc_seen;              /* the spending total of the harness that s_acc_real has already */
+static void saved_account(void);
 static size_t s_reply_len;
 static bool s_reply_ok;
 static int s_reply_limit_ms = REPLY_LIMIT_MS;
@@ -316,6 +336,7 @@ static void on_event(void *ud, int ev, const char *s, size_t n)
         break;
     case AG_EV_STATUS:
         say("%.*s", (int)n, s);
+        saved_account();        /* the line after each request to the model comes through here */
         break;
     case AG_EV_ERROR:
         say("error: %.*s", (int)n, s);
@@ -516,6 +537,66 @@ void board_spend(int64_t nusd)
 {
     if (s_agent)
         ag_spend(s_agent, nusd);
+    saved_account();
+}
+
+/* Agent task. Adds what the board spent since the last call to the sum of /save, and writes the sum to flash when it
+ * passed the value that is there. Call it before ag_close() too (then set s_acc_seen to 0): a new agent counts from 0. */
+static void saved_account(void)
+{
+    int64_t now;
+    if (!s_saved_amount)
+        return;
+    now = spent_now();
+    s_acc_real += now - s_acc_seen;     /* less than before: a speech request gave a part of its estimate back */
+    s_acc_seen = now;
+    if (s_acc_real > s_saved_used) {
+        s_saved_used = (s_acc_real + 9999999) / 10000000 * 10000000;
+        if (!save_set_used(s_saved_used)) {
+            /* Without the record, a restart would give the full amount again. */
+            s_saved_amount = 0;
+            s_turns_on = false;
+            say("error: cannot write the sum of the money to flash; script turns are off, and /save is necessary again");
+        }
+    }
+}
+
+/* At the start, before the agent task runs: loads what /save wrote. */
+static bool ident_ok(const char *s, size_t max);
+static void saved_load(void)
+{
+    static save_Data d;
+    const char *host;
+    if (!save_read(&d))
+        return;
+    s_saved = true;
+    if (ident_ok(d.model, sizeof s_model - 1))
+        strcpy(s_model, d.model);
+    if (ident_ok(d.effort, sizeof s_effort - 1))
+        strcpy(s_effort, d.effort);
+    if (d.cap_nusd >= 10000000LL && d.cap_nusd <= 10000000000000LL)
+        s_cap_nusd = d.cap_nusd;
+    ag_provider(s_model, &host, NULL);  /* the same rule as /key: a Claude key goes to the Claude API only */
+    if (strlen(d.key) >= 20 && (strncmp(d.key, "sk-ant-", 7) == 0) == (strcmp(host, "api.anthropic.com") == 0))
+        strcpy(s_key, d.key);
+    if (d.skey[0])
+        https_set_speech_key(d.skey);
+    if (d.ssid[0])
+        net_set_wifi(d.ssid, d.eap ? d.identity : NULL, d.password);
+    s_saved_amount = d.amount_nusd > 0 ? d.amount_nusd : 0;
+    s_saved_used = s_acc_real = d.used_nusd > 0 ? d.used_nusd : 0;
+    if (s_saved_amount > s_saved_used) {
+        s_turns_budget = s_saved_amount - s_saved_used;
+        s_turns_base = 0;
+        s_turns_on = true;
+    }
+    memset(&d, 0, sizeof d);
+    if (!s_saved_amount)
+        say("credentials loaded from flash (/save)");
+    else
+        say("credentials loaded from flash (/save); scripts can spend money: $%d.%02d of $%d.%02d is used%s", (int)(s_saved_used / 1000000000),
+            (int)(s_saved_used % 1000000000 / 10000000), (int)(s_saved_amount / 1000000000), (int)(s_saved_amount % 1000000000 / 10000000),
+            s_turns_on ? "" : ", so script turns are off");
 }
 
 /* turn.start(text) -> true; or nil, message */
@@ -752,6 +833,8 @@ static void agent_command(char *line, char *reply, size_t rcap)
             int64_t used = spent_now() - s_turns_base;
             s_turns_budget = used < s_turns_budget ? s_turns_budget - used : 0;
             s_turns_base = 0;
+            saved_account();
+            s_acc_seen = 0;
             ag_close(s_agent);
             s_agent = NULL;
             snprintf(reply, rcap, "setting changed; the conversation was cleared");
@@ -774,6 +857,8 @@ static void agent_command(char *line, char *reply, size_t rcap)
             snprintf(reply, rcap, "memory erased (%d files); conversation cleared", n);
     } else if (strcmp(argv[0], "/forget") == 0) {
         if (s_agent) {
+            saved_account();
+            s_acc_seen = 0;
             ag_close(s_agent);
             s_agent = NULL;
         }
@@ -782,14 +867,76 @@ static void agent_command(char *line, char *reply, size_t rcap)
         https_forget_speech_key();
         s_turns_on = false;
         s_turns_budget = s_turns_base = 0;
-        snprintf(reply, rcap, "credentials and conversation erased from RAM");
+        snprintf(reply, rcap, "credentials and conversation erased from RAM%s", s_saved ? "; the copy in flash stays, and the next start loads it (/unsave erases it)" : "");
+    } else if (strcmp(argv[0], "/save") == 0 && argc <= 2) {
+        static save_Data d;
+        const char *why;
+        int64_t amount = 0;
+        if (argc == 2) {
+            char *end;
+            double usd = strtod(argv[1], &end);
+            if (*end != 0 || !(usd >= 0.01 && usd <= 10000.0)) {
+                snprintf(reply, rcap, "error: /save, or /save <dollars> with a number from 0.01 to 10000");
+                return;
+            }
+            amount = (int64_t)(usd * 100.0 + 0.5) * 10000000LL;
+        }
+        memset(&d, 0, sizeof d);
+        if (!s_key[0] || !net_copy_wifi(d.ssid, sizeof d.ssid, d.identity, sizeof d.identity, d.password, sizeof d.password, &d.eap)) {
+            memset(&d, 0, sizeof d);
+            snprintf(reply, rcap, "error: nothing to save: send /wifi (or /eap) and /key first");
+            return;
+        }
+        strcpy(d.key, s_key);
+        https_copy_speech_key(d.skey, sizeof d.skey);
+        strcpy(d.model, s_model);
+        strcpy(d.effort, s_effort);
+        d.cap_nusd = s_cap_nusd;
+        d.amount_nusd = amount;
+        why = save_write(&d);
+        if (why) {
+            memset(&d, 0, sizeof d);
+            s_saved = save_present();
+            if (!s_saved)
+                s_saved_amount = 0;
+            snprintf(reply, rcap, "error: not saved: %s", why);
+            return;
+        }
+        s_saved = true;
+        s_saved_amount = amount;
+        s_saved_used = s_acc_real = 0;
+        s_acc_seen = spent_now();
+        if (amount) {           /* now as after the next start */
+            s_turns_budget = amount;
+            s_turns_base = spent_now();
+            s_turn_tokens = TURN_BURST;
+            s_turns_on = true;
+            snprintf(reply, rcap, "saved in flash: wifi, api key%s, model, effort, cap. Each start loads them, and scripts can spend $%d.%02d in total from now",
+                     d.skey[0] ? ", speech key" : "", (int)(amount / 1000000000), (int)(amount % 1000000000 / 10000000));
+        } else {
+            snprintf(reply, rcap, "saved in flash: wifi, api key%s, model, effort, cap. Each start loads them. Scripts get no permission to spend money at a start (/save <dollars> gives it)",
+                     d.skey[0] ? ", speech key" : "");
+        }
+        memset(&d, 0, sizeof d);
+    } else if (strcmp(argv[0], "/unsave") == 0 && argc == 1) {
+        const char *why = save_erase();
+        s_saved = false;
+        s_saved_amount = 0;
+        if (why)
+            snprintf(reply, rcap, "error: %s", why);
+        else
+            snprintf(reply, rcap, "the credentials in flash are erased; the copy in RAM stays until /forget or a restart");
     } else if (strcmp(argv[0], "/turns") == 0 && argc == 1) {
         int64_t used = spent_now() - s_turns_base;
+        char saved[80] = "";
+        if (s_saved_amount)
+            snprintf(saved, sizeof saved, "; since /save: $%d.%02d of $%d.%02d", (int)(s_saved_used / 1000000000),
+                     (int)(s_saved_used % 1000000000 / 10000000), (int)(s_saved_amount / 1000000000), (int)(s_saved_amount % 1000000000 / 10000000));
         if (s_turns_on)
-            snprintf(reply, rcap, "script turns: on, $%d.%04d of $%d.%02d used", (int)(used / 1000000000), (int)(used % 1000000000 / 100000),
-                     (int)(s_turns_budget / 1000000000), (int)(s_turns_budget % 1000000000 / 10000000));
+            snprintf(reply, rcap, "script turns: on, $%d.%04d of $%d.%02d used%s", (int)(used / 1000000000), (int)(used % 1000000000 / 100000),
+                     (int)(s_turns_budget / 1000000000), (int)(s_turns_budget % 1000000000 / 10000000), saved);
         else
-            snprintf(reply, rcap, "script turns: off");
+            snprintf(reply, rcap, "script turns: off%s", saved);
     } else if (strcmp(argv[0], "/turns") == 0 && strcmp(argv[1], "on") == 0 && argc <= 3) {
         int64_t budget = TURN_BUDGET_DEFAULT;
         if (argc == 3) {
@@ -813,7 +960,7 @@ static void agent_command(char *line, char *reply, size_t rcap)
     } else if (strcmp(argv[0], "/turns") == 0) {
         snprintf(reply, rcap, "error: /turns, /turns on [dollars] or /turns off");
     } else {
-        snprintf(reply, rcap, "error: use /run <script>, /set model|effort|cap <value>, /reset, /wipe, /forget, /stats, /turns or /halt");
+        snprintf(reply, rcap, "error: use /run <script>, /set model|effort|cap <value>, /reset, /wipe, /forget, /save [dollars], /unsave, /stats, /turns or /halt");
     }
 }
 
@@ -908,12 +1055,16 @@ static void agent_task(void *arg)
     net_set_idle(agent_idle);
     net_set_stop(stop_wanted);
     s_busy = false;
-    say("esp-lain %s ready. Credentials live in RAM only: send /wifi (or /eap) and /key.", VERSION);
+    if (s_saved)
+        say("esp-lain %s ready. Credentials are loaded from flash (/save).", VERSION);
+    else
+        say("esp-lain %s ready. Credentials live in RAM only: send /wifi (or /eap) and /key.", VERSION);
     for (;;) {
         int wait = -1;
         bool script = false;        /* the message is a sentence from turn.start */
         do_halt(NULL, 0);
         https_tick();
+        saved_account();
         if (s_agent) {
             /* Nothing else runs now: this is the time for the background tasks. A /stop that came while nothing ran
              * is not meant for the task that starts next. */
@@ -1049,12 +1200,12 @@ static void status(void)
     strcpy(effort, s_effort);
     cap = s_cap_nusd;
     taskEXIT_CRITICAL(&s_cfg_mux);
-    say("status version=%s wifi=%s ip=%s rssi=%d key=%s busy=%d model=%s effort=%s cap=%d.%02d heap=%u psram=%u safe=%d fs=%u/%u tasks=%d speechkey=%s turns=%s %s %s", VERSION,
+    say("status version=%s wifi=%s ip=%s rssi=%d key=%s busy=%d model=%s effort=%s cap=%d.%02d heap=%u psram=%u safe=%d fs=%u/%u tasks=%d speechkey=%s turns=%s saved=%s %s %s", VERSION,
         !net_has_wifi() ? "none" : net_up() ? "up" : "connecting", net_ip(ip), net_rssi(), s_key[0] ? "set" : "none", (int)s_busy, model,
         effort, (int)(cap / 1000000000), (int)(cap % 1000000000 / 10000000),
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         (int)store_safe_mode(), (unsigned)fs_used, (unsigned)fs_total, (int)s_ntasks, https_has_speech_key() ? "set" : "none",
-        s_turns_on ? "on" : "off", ble, peer);
+        s_turns_on ? "on" : "off", s_saved ? "yes" : save_available() ? "no" : "na", ble, peer);
     if (net_has_wifi() && !net_up() && net_last_error(err)[0])
         say("wifi: %s", err);
 }
@@ -1208,14 +1359,14 @@ static void idle_command(int argc, char **argv)
         int n = net_scan(scan_cb, NULL);
         say("scan done %d", n);
     } else {
-        say("error: unknown command. /status /scan /wifi /eap /key /speechkey /set /turns /stats /run /reset /wipe /forget /stop /halt /reboot /ble");
+        say("error: unknown command. /status /scan /wifi /eap /key /speechkey /set /turns /save /unsave /stats /run /reset /wipe /forget /stop /halt /reboot /ble");
     }
 }
 
 /* Is this a command that the agent task must run? */
 static bool for_agent(const char *line)
 {
-    static const char *const names[] = {"/run", "/set", "/reset", "/wipe", "/forget", "/stats", "/turns"};
+    static const char *const names[] = {"/run", "/set", "/reset", "/wipe", "/forget", "/stats", "/turns", "/save", "/unsave"};
     size_t i;
     if (strcmp(line, "/turns off") == 0)        /* the console task does this one, so that it works during a turn too */
         return false;
@@ -1255,6 +1406,8 @@ static void feed(Input *in, const char *buf, int n)
         in->line[in->len] = 0;
         if (in->overflow) {
             say("error: line too long (limit %d bytes)", LINE_CAP - 1);
+        } else if (in->from_ble && strncmp(in->line, "/save", 5) == 0 && (in->line[5] == 0 || in->line[5] == ' ')) {
+            say("error: /save works on the USB port only");     /* it changes where the keys are for a long time */
         } else if (in->len && in->line[0] == '/' && !for_agent(in->line)) {
             command(in->line, in->from_ble);
         } else if (in->len) {
@@ -1314,6 +1467,7 @@ void app_main(void)
     bool agent_ok = xTaskCreatePinnedToCore(agent_task, "agent", AGENT_STACK, NULL, 5, &agent, 1) == pdPASS;
     net_init();
     ble_init();
+    saved_load();       /* the agent task still waits, so its variables are free */
     if (agent_ok)
         xTaskNotifyGive(agent);
     xTaskCreatePinnedToCore(console_task, "console", 8192, NULL, 6, NULL, 0);

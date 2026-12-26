@@ -205,6 +205,10 @@ static volatile uint32_t *reg_addr(sal_State *S, int arg, bool write)
             sal_error(S, "the eFuse registers (0x60007000) are read-only here: a write to eFuse is permanent");
         if (in_block(addr, 0x60002000u) || in_block(addr, 0x60003000u))
             sal_error(S, "the SPI0 and SPI1 registers (0x60002000, 0x60003000) are read-only here: flash and PSRAM use them");
+        /* The cache and the MMU table decide which flash and PSRAM pages the program sees. No driver needs a write
+         * there, a wrong write damages memory, and a new mapping would let a script read the partition of /save. */
+        if (in_block(addr, 0x600C4000u) || in_block(addr, 0x600C5000u))
+            sal_error(S, "the cache and MMU registers (0x600C4000, 0x600C5000) are read-only here: the memory of the program depends on them");
     }
     return (volatile uint32_t *)(uintptr_t)addr;
 }
@@ -425,7 +429,7 @@ void periph_setup_script(ag_Agent *A, sal_State *S)
     ag_adddoc(A, "i2c.read", "(addr, n [, bus])", "Reads n bytes from a device. Returns a string, or nil and a message.");
     ag_adddoc(A, "i2c.xfer", "(addr, data, n [, bus])", "Writes data, then reads n bytes after a repeated start (the usual way to read a register). Returns a string, or nil and a message.");
     ag_adddoc(A, "reg.read", "(addr)", "Returns the 32-bit value of a peripheral register (0x60000000 to 0x600D0FFC). A wrong address can crash the board.");
-    ag_adddoc(A, "reg.write", "(addr, value [, mask])", "Writes a peripheral register. With mask, only the bits that are 1 in mask change. eFuse, SPI0 and SPI1 are read-only; the USB serial port is not available.");
+    ag_adddoc(A, "reg.write", "(addr, value [, mask])", "Writes a peripheral register. With mask, only the bits that are 1 in mask change. eFuse, SPI0, SPI1, the cache and the MMU are read-only; the USB serial port is not available.");
     ag_adddoc(A, "adc.read", "(pin)", "Reads the voltage on GPIO 1 to 10 (0 to about 3100 mV). Returns millivolts and the raw 12-bit value.");
     ag_adddoc(A, "pwm.start", "(pin, hz [, duty])", "Starts a square wave: 10 Hz to 40 MHz, duty 0.0 to 1.0 (default 0.5). At most 4 pins. At high frequencies the duty has few steps. Returns the frequency that was set, or nil and a message.");
     ag_adddoc(A, "pwm.stop", "(pin)", "Stops the square wave on a pin.");

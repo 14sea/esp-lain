@@ -10,7 +10,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.17. Tested on two board types. |
+| Board firmware (`firmware/agent`) | Version 0.18. Tested on two board types (0.16 to 0.18: on the board with the microphone only). |
 | Board functions for scripts | HTTPS requests, GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory (internal RAM and PSRAM) and channels for DMA, facts about the chip, TCP, files. |
 | Pictures for the model (`see`) | Complete. Tested on the board with frames of the camera. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
@@ -19,6 +19,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 | Conversation through Bluetooth LE | Complete. Tested with a second ESP32-S3 board as the bridge. Not tested with a telephone. |
 | Bridge firmware (`firmware/blebridge`) | Version 0.3. |
 | Messages between two boards through Bluetooth LE (the peer link) | Complete. Tested with two boards. |
+| Credentials in flash, for a board that works without a computer (`/save`) | Complete (firmware 0.18). It is an option, and it is off until you send the command. Tested on the board. |
 | Speech services for scripts, and turns that a script starts | Complete (firmware 0.16). The model made the drivers for conversation by voice itself. Tested on the board with a person who spoke Chinese. |
 
 ## How the system operates
@@ -40,12 +41,13 @@ The conversation is in RAM only. A reset erases it.
 
 ## Security
 
-- The firmware contains no credentials, and it does not write credentials to flash. The Wi-Fi credentials and the API key are in RAM only. Send them again after each reset.
+- The firmware contains no credentials. It writes credentials to flash only after the command `/save` (since firmware 0.18). Without this command, the Wi-Fi credentials and the keys are in RAM only, and you send them again after each reset.
+- After `/save`, the Wi-Fi credentials and the keys are in the flash of the board, and they are not encrypted. A person who has the board can read them through the USB port. Refer to "A board that works without a computer" before you use this command.
 - No script function gives the API key. But `reg` and `dma` give direct access to the hardware, and a script that uses them with bad intent can read the RAM. The sandbox is a protection against accidents. It is not a protection against a hostile script.
 - The key of one provider does not go to a different provider. The firmware erases the key when the new model has a different provider. The firmware and `tools/chat.py` do not accept a Claude key for a DeepSeek model, or the opposite.
 - The harness stops when the estimated cost gets to the spending cap. The default cap is 2 dollars.
-- The key for the speech services (`/speechkey`) is a second key. It is in RAM only. A script cannot read it: the script asks for it with `key = "speech"`, and the firmware puts it into the request. The firmware does this only for a POST request to `api.deepseek.com` with the path `/v1/tools/asr` or `/v1/tools/tts`. The firmware does not accept a Claude key as the speech key.
-- After a reset, only a person at the console can make the board spend money. A script can start a turn of the model, or use the speech services in a background task, only after the command `/turns on`. This command gives an amount of money (the default is 0.50 dollars). When the scripts have spent this amount, the firmware refuses them until you send the command again. Refer to "Turns that a script starts".
+- The key for the speech services (`/speechkey`) is a second key. It is in RAM only, unless you send `/save`. A script cannot read it: the script asks for it with `key = "speech"`, and the firmware puts it into the request. The firmware does this only for a POST request to `api.deepseek.com` with the path `/v1/tools/asr` or `/v1/tools/tts`. The firmware does not accept a Claude key as the speech key.
+- After a reset, only a person at the console can make the board spend money, unless you gave an amount with `/save <dollars>`. A script can start a turn of the model, or use the speech services in a background task, only after the command `/turns on`. This command gives an amount of money (the default is 0.50 dollars). When the scripts have spent this amount, the firmware refuses them until you send the command again. Refer to "Turns that a script starts".
 - With `https.request`, a script can send data to each server on the Internet. The `tcp` functions permitted this before, without TLS.
 - A device that is paired through Bluetooth can do all that the USB port can do. Pair only your own devices. The board of the peer link is different: it can send and receive text messages only (refer to "Messages between two boards").
 - For WPA2-Enterprise, the firmware does not examine the certificate of the authentication server.
@@ -131,6 +133,7 @@ python tools/chat.py --wipe                  # deletes the memory files of the m
 | `--model`, `--effort`, `--cap` | Change the model, the effort and the spending cap in dollars. The name of the model selects the provider, for example `--model deepseek-flash`. |
 | `--speech`, `--speech-key-file <file>` | Send the key for the speech services too. The default file is `secret/deepseek_api.txt`. With `--run`, this option also sends the Wi-Fi credentials. |
 | `--turns <dollars>`, `--turns off` | Send `/turns on <dollars>` or `/turns off`. Refer to "Turns that a script starts". |
+| `--save [dollars]`, `--unsave` | `--save` sends the credentials (with `--speech`: the speech key too), then `/save` or `/save <dollars>`, and stops. `--unsave` sends `/unsave` and stops. Refer to "A board that works without a computer". |
 | `--run <script>` | Runs a script directly. It is free, because it does not use the API. Add `--net` if the script uses the network. |
 | `--reset`, `--wipe`, `--reboot`, `--halt` | Send the commands with the same names. Refer to "Commands of the firmware". |
 | `--timeout <seconds>` | The time without output after which the program stops a turn. The default is 180. |
@@ -151,14 +154,16 @@ You can send a message while the model works. The firmware keeps the message, an
 | `/set model\|effort\|cap <value>` | Changes a setting. This clears the conversation and starts the script state again. A model of a different provider also erases the API key. The cap is a number of dollars from 0.01 to 10000. |
 | `/turns on [dollars]` | Permits scripts to start turns of the model, and to use the speech services by themselves, until they have spent this amount. The default is 0.50. A second command starts the count again. |
 | `/turns off`, `/turns` | Take the permission back (this works during a turn too), and show the condition and the amount that is used. After a reset and after `/forget`, the permission is off. |
-| `/status`, `/stats`, `/scan` | Show the status, the usage, and the networks in range. |
+| `/save`, `/save <dollars>` | Writes the Wi-Fi credentials, the keys and the settings that are in RAM to the flash of the board. Each start loads them. With an amount, scripts also get the permission of `/turns on` at each start, for this amount in total. USB port only. Refer to "A board that works without a computer". |
+| `/unsave` | Erases them from flash. The copy in RAM stays. |
+| `/status`, `/stats`, `/scan` | Show the status, the usage, and the networks in range. In the status, `saved` is `yes`, `no`, or `na` (the partition table of the board has no partition for `/save`). |
 | `/run <script>` | Runs a script directly. The script and its output do not go to the model. No network and no key are necessary. The output can have a maximum of 4096 bytes. |
 | `/reset` | Clears the conversation. The memory files stay. |
 | `/wipe` | Deletes the memory files of the model and clears the conversation. Other files stay. |
-| `/forget` | Erases the credentials and the conversation from RAM. The memory files stay. |
+| `/forget` | Erases the credentials and the conversation from RAM. The memory files stay. The copy that `/save` wrote to flash stays too, and the next start loads it. |
 | `/stop` or Ctrl-C | Stops the current turn. If a background task runs at that time, only this run of the task stops. The task stays and runs again at its subsequent time. |
 | `/halt` | Removes all background tasks, stops all PWM outputs, makes each pin that a script made an output with `gpio.mode` an input again, and stops the DMA channels that scripts have. You can send it at all times, also during a turn. It does not stop the turn. The model gets a `[harness]` line about it. I2C, the WS2812 pin, and the pins and peripherals that a script set with `reg` do not change. |
-| `/reboot` | Starts the board again. This erases the credentials. Since firmware 0.15, it resets the digital core of the chip: the pins and all peripherals have their start condition after it, as after a reset through the USB port. The record about the script that ran stays. |
+| `/reboot` | Starts the board again. This erases the credentials in RAM. Since firmware 0.15, it resets the digital core of the chip: the pins and all peripherals have their start condition after it, as after a reset through the USB port. The record about the script that ran stays. |
 | `/ble` | Shows the Bluetooth status. |
 | `/ble on`, `/ble off` | Start and stop the Bluetooth console. After a reset, it is on. The peer link has its own switch. USB port only. |
 | `/ble forget` | Deletes all pairings and closes the connection. USB port only. |
@@ -322,6 +327,8 @@ WARNING: Be careful with `reg`. An incorrect address or value can cause a reset.
 
 WARNING: Use an API key that you can revoke. With `reg`, a script can use a peripheral with DMA to copy RAM. Thus `reg` decreases the protection of the key against a script.
 
+Since firmware 0.18, the registers of the cache and of the MMU (0x600C4000, 0x600C5000) are read-only for scripts, as the registers of eFuse, SPI0 and SPI1 are. No driver needs a write there, a wrong write damages the memory of the program, and a new mapping would let a script read the partition of `/save`.
+
 ### HTTPS requests and the speech services
 
 `https.request(method, host, path [, options])` sends one request and waits for the response. It gives the status code, the body, the content type of the response, and `true` if the body was cut. If no complete response comes, it gives `nil` and a message.
@@ -362,6 +369,27 @@ The rule for the money:
 - A script that runs for the person at the console (in a turn that the person typed, or with `/run`) can use the speech services without the permission. A background task cannot, also if it runs during such a turn.
 - `turn.start` has a second limit: 10 calls, then one more each 10 seconds. This limit is for a script with an error that starts turns that fail immediately.
 - A message from the other board of the peer link does not start a turn. The system prompt tells the model that a script must not give such a message to `turn.start`. The firmware cannot prevent this.
+
+### A board that works without a computer
+
+Usually a computer sends the credentials after each start. A board that does conversation by voice with a button has no computer. For this, firmware 0.18 has the command `/save`. It is an option: a board that never got this command keeps its credentials in RAM only.
+
+WARNING: After `/save`, the Wi-Fi password, the API key and the speech key are in the flash of the board. They are not encrypted. A person who has the board and a USB cable can read them with `esptool`. Use keys that have a spending limit and that you can revoke. Send `/unsave` before you give the board to a different person.
+
+- `/save` writes these items to flash: the Wi-Fi credentials, the API key, the speech key (if there is one), the model, the effort and the cap. It writes what is in RAM at that time. If you change a setting or a key later, send `/save` again.
+- Each start loads the items, and the board connects to the network. The boot scripts run as usual, so a driver for push to talk starts too.
+- `/save <dollars>` also gives scripts the permission of `/turns on` at each start. The amount is for all the money that the board spends from this command on: the model and the speech services, also in a turn that a person typed. The firmware keeps the sum in flash. Thus a board that starts again and again cannot spend the amount again and again. When the sum gets to the amount, a start gives scripts no permission. Send `/save <dollars>` again, or `/turns on` for the time until the next start.
+- The sum in flash goes up in steps of one cent, and it is rounded up. A reset loses only the cost after the last step. As with `/turns on`, the firmware examines the amount before each request, so one request can go above it.
+- `/save` without an amount gives scripts no permission at a start. `/turns off` operates until the next start only.
+- `/unsave` erases the items from flash. `/forget` erases only the copy in RAM, and tells you that the copy in flash stays.
+- `/save` operates on the USB port only. A device that is connected through Bluetooth cannot send it.
+- The firmware does not clear the conversation after some time. A long conversation makes each first sentence after a pause more expensive, because the prompt cache of the provider keeps the conversation for some minutes only. `/reset` clears the conversation.
+
+The storage: the items are in a partition of their own (`creds`, 24 KB, an NVS partition without encryption). `/unsave` erases the full partition, and `/save` does this before it writes. A delete of the entries only would leave the keys in the flash. NVS encryption is not used: it needs a key in eFuse, which is permanent, and it protects against a copy of the flash only. A person with the board can load a different firmware that reads the data through the same key. A script cannot read the partition: the registers of SPI1, of the cache and of the MMU are read-only for scripts.
+
+Flash wear: only the sum of the money is written again and again. Each new value is one entry of 32 bytes. NVS erases a page only when its 126 entries are used, and the partition has 6 pages. Thus one page is erased one time for approximately 600 new values. The flash permits approximately 100,000 erase cycles, which is the sum for 60 million cents. The firmware writes nothing to flash at a start. The firmware does not limit the writes of scripts to their files.
+
+A board that had a firmware before 0.18 has a partition table without `creds`. Firmware 0.18 operates on it, `/status` shows `saved=na`, and `/save` tells you the cause. Write the new table one time: `idf.py partition-table-flash`, or the fourth argument of `tools/flash_remote.sh`. The new table adds the partition at the end and moves nothing, so the files stay.
 
 ### Files and boot scripts
 
@@ -552,11 +580,13 @@ A message from the other board is input from a different device. The rules in th
 You can connect the board to a different Linux computer that you can get access to with SSH. `python3` and `pyserial` are necessary on that computer. The credential files stay on your computer.
 
 ```sh
-tools/flash_remote.sh user@host [port] [application file]   # writes the application only; stop relay.py first
+tools/flash_remote.sh user@host [port] [application file] [partition table file]   # stop relay.py first
 scp tools/relay.py user@host:/tmp/
 ssh -L 15556:127.0.0.1:5556 user@host python3 -u /tmp/relay.py /dev/serial/by-id/<port> 5556
 python tools/chat.py --port socket://127.0.0.1:15556 "your message"     # in a second terminal
 ```
+
+`tools/flash_remote.sh` writes the application only. With a partition table file (`build/partition_table/partition-table.bin`), it writes the table too.
 
 `tools/relay.py` copies bytes between the serial port and a TCP port on `127.0.0.1`. It does not store data. The SSH tunnel is the only connection to it. `tools/flash_remote.sh` puts its copy of the application file into a new directory on the other computer that only the user can read, and removes the directory when it stops. It refuses a host name, a port name or a file name that contains characters with a special function in a shell.
 
@@ -687,6 +717,23 @@ Speech services and turns that a script starts (firmware 0.16, 2026-12-26, the b
 | `turn.start` from a `/run` script, with an API key that is not valid (the request costs nothing) | Satisfactory. The turn started after the script ended, the API gave status 401, the function from `turn.on_reply` got an empty text and `false`, and the last line was `script turn: failed`. |
 | A background task calls `turn.start` again and again (with the same key) | Satisfactory. Call 12 was refused: too many turns in a short time. |
 | Free internal RAM: idle; with Wi-Fi up and the connection of a script open | 58.2 KB; 53.3 KB. |
+
+Credentials in flash (firmware 0.18, 2026-12-26, the board with the microphone and the speaker; 0.06 dollars for two turns of the model; no sound):
+
+| Item | Result |
+|---|---|
+| Firmware 0.18 on the old partition table | Satisfactory. The board operated as before. `/status` showed `saved=na`, and `/save` and `/unsave` gave the cause (`the partition table of an older firmware`). |
+| The new partition table, written with `tools/flash_remote.sh` | Satisfactory. The files were there as before (40,411 bytes used), and the boot script ran. |
+| `/save` with nothing in RAM | Satisfactory. Refused. |
+| `/save`, then `/reboot` | Satisfactory. The start printed `credentials loaded from flash (/save)`. Wi-Fi was connected in less than 10 seconds, and the two keys, the model and the cap (10 dollars) were set. No computer sent data. Script turns were off. |
+| `/save 0.05`, `/reboot`, then a turn that a script started (0.027 dollars) | Satisfactory. Script turns were on after the start. After the turn, the sum in flash was 0.03 dollars. |
+| `/reboot`, one more such turn, `/reboot` | Satisfactory. The start showed `$0.03 of $0.05 is used`, and the amount for the turn was 0.02 dollars. The request went above it (the firmware examines the amount before each request), and the sum was 0.06 dollars. The subsequent start showed `so script turns are off`, and `turn.start` was refused. |
+| `/forget`, then `/reboot` | Satisfactory. `/forget` erased RAM and told about the copy in flash. The start loaded the copy. |
+| `/unsave`, then `/reboot`, then a read of the partition with `esptool` | Satisfactory. After the start the board had no credentials. All 24,576 bytes of the partition were 0xFF. |
+| A script writes to 0x600C4000 and 0x600C5000 with `reg.write` | Satisfactory. Refused. `reg.read` operated. |
+| `tools/chat.py --speech --cap 10 --save 10`, then `/reboot` | Satisfactory. The board came up with Wi-Fi, the keys, script turns on and the button task of the push to talk driver. |
+
+Not tested for firmware 0.18: a start after the power was off (the tests used `/reboot`, which resets the digital core), `/save` from a Bluetooth device (the firmware refuses it; no bridge was paired with this board), credentials of a WPA2-Enterprise network, a key for a DeepSeek model, a write to flash that fails, and the Freenove board (the firmware was built for it only).
 
 Conversation by voice, with the real API (firmware 0.16, 2026-12-26, the same board):
 

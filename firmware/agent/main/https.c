@@ -89,6 +89,13 @@ bool https_has_speech_key(void)
     return s_skey[0] != 0;
 }
 
+void https_copy_speech_key(char *dst, size_t cap)
+{
+    taskENTER_CRITICAL(&s_key_mux);
+    snprintf(dst, cap, "%s", s_skey);
+    taskEXIT_CRITICAL(&s_key_mux);
+}
+
 /* The number of characters that the speech service counts for the JSON body of a request: the characters of the
  * string "text" of the object, and a character outside ASCII counts 2. If the body is not such an object, all its
  * characters are counted: an estimate that is too high is better than one that is too low. */

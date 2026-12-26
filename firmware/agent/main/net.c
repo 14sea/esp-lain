@@ -130,6 +130,17 @@ void net_forget(void)
     memset(&s_cred, 0, sizeof s_cred);
 }
 
+bool net_copy_wifi(char *ssid, size_t scap, char *identity, size_t icap, char *password, size_t pcap, bool *eap)
+{
+    if (!s_have)
+        return false;
+    snprintf(ssid, scap, "%s", s_cred.ssid);
+    snprintf(identity, icap, "%s", s_cred.eap ? s_cred.identity : "");
+    snprintf(password, pcap, "%s", s_cred.password);
+    *eap = s_cred.eap;
+    return true;
+}
+
 bool net_set_wifi(const char *ssid, const char *identity, const char *password)
 {
     esp_err_t e;

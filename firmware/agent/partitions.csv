@@ -4,10 +4,13 @@
 #   starts ota_0 while the "otadata" partition is empty. The second place and "otadata" are here now so that an update
 #   function later does not need a new table (a new table erases the files).
 # "storage" holds the files that scripts write (SPIFFS).
-# The flash from 0xa20000 to the end (5.9 MB) has no partition.
+# "creds" holds the credentials after /save and nothing else (save.c). It is at the end, so the other partitions and
+#   the files are where they were before firmware 0.18.
+# The flash from 0xa26000 to the end (5.9 MB) has no partition.
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
 ota_0,    app,  ota_0,   0x10000,  0x300000,
 ota_1,    app,  ota_1,   0x310000, 0x300000,
 otadata,  data, ota,     0x610000, 0x2000,
 storage,  data, spiffs,  0x620000, 0x400000,
+creds,    data, nvs,     0xa20000, 0x6000,

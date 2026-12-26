@@ -60,6 +60,7 @@ void https_setup_script(ag_Agent *A, sal_State *S);
 const char *https_set_speech_key(const char *key);      /* NULL = stored (RAM only); or the reason why not */
 void https_forget_speech_key(void);
 bool https_has_speech_key(void);
+void https_copy_speech_key(char *dst, size_t cap);      /* for /save only; "" if there is no key */
 void https_tick(void);          /* closes a connection that is of no more use; call it in the agent task, outside scripts */
 
 /* main.c: one status line to the console */
@@ -70,5 +71,23 @@ void turn_setup_script(ag_Agent *A, sal_State *S);      /* turns that a script s
  * not, `why` gets the reason. board_spend: adds nusd to the spending total (negative = a correction). */
 bool board_spend_ok(int64_t nusd, char *why, size_t cap);
 void board_spend(int64_t nusd);
+
+/* save.c: the credentials in flash, an option that is off until the owner sends /save */
+typedef struct {
+    uint32_t magic;
+    bool eap;                   /* the Wi-Fi network has an identity (WPA2-Enterprise) */
+    char ssid[33], identity[96], password[65];
+    char key[200], skey[200];   /* the API key; the speech key or "" */
+    char model[64], effort[16];
+    int64_t cap_nusd;
+    int64_t amount_nusd;        /* the money that the board can spend from /save on, by scripts too; 0 = scripts get no permission */
+    int64_t used_nusd;          /* of amount_nusd; kept as its own entry, not in the record */
+} save_Data;
+bool save_available(void);      /* the partition table has the partition */
+bool save_present(void);        /* credentials are in flash */
+bool save_read(save_Data *d);
+const char *save_write(save_Data *d);   /* NULL = done; or the reason why not */
+const char *save_erase(void);
+bool save_set_used(int64_t nusd);
 
 #endif
