@@ -51,7 +51,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.18"
+#define VERSION "0.19"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -130,6 +130,90 @@ static size_t s_reply_len;
 static bool s_reply_ok;
 static int s_reply_limit_ms = REPLY_LIMIT_MS;
 
+/* ---- The output must not come back as input ----
+ * A Linux computer gives a serial port that was plugged in a short time ago the settings of a terminal: it sends each
+ * character that it receives back (echo). The settings change only when a program sets them, and a program such as
+ * `cat` never does. Then the lines that the board prints come back to the board as lines of the person. The lines
+ * that waited in the output buffer come back in the moment a program opens the port, before it can set anything. A
+ * line of text then starts a turn of the model, which costs money, and a line that starts with "/" is a command: the
+ * text of the model or of a script could operate the console in this way. Found on 2026-12-26 with /save: the board
+ * had its keys when the port was opened, and a turn started that nobody asked for.
+ * Two rules stop this (input_refused):
+ *   1. A line that is the same as a line the board printed in the last ECHO_MS is ignored. The board keeps a hash of
+ *      its last ECHO_RING lines, as they are and as a terminal echoes them (a control character comes back as ^X).
+ *   2. After a start, the USB port is locked: the board ignores all lines from it until the line /status comes
+ *      (tools/chat.py sends it first). /stop, /halt and /turns off work at all times: they only take something away.
+ *      While the port is locked, a /status that is the same as one of the last ECHO_RING printed lines is ignored
+ *      too. This rule is for the lines that waited in the buffer for a long time, and for pieces of lines.
+ *      The port is locked again when the USB host goes away.
+ * Bluetooth has rule 1 only: a paired device does not echo. */
+#define ECHO_RING 256
+#define ECHO_MS 2000
+static struct {
+    uint32_t raw, ctl;          /* FNV-1a of the line: as it is, and with ^X for the control characters */
+    uint32_t ms;
+} s_echo[ECHO_RING];            /* with s_out_lock */
+static int s_echo_pos, s_echo_n;
+static uint32_t s_eh_raw = 2166136261u, s_eh_ctl = 2166136261u;        /* of the line that is not complete yet */
+static size_t s_eh_len;
+static volatile unsigned s_ignored;     /* lines that input_refused refused, for /status */
+
+static void echo_end(void)
+{
+    if (s_eh_len) {
+        s_echo[s_echo_pos].raw = s_eh_raw;
+        s_echo[s_echo_pos].ctl = s_eh_ctl;
+        s_echo[s_echo_pos].ms = (uint32_t)(esp_timer_get_time() / 1000);
+        s_echo_pos = (s_echo_pos + 1) % ECHO_RING;
+        if (s_echo_n < ECHO_RING)
+            s_echo_n++;
+    }
+    s_eh_raw = s_eh_ctl = 2166136261u;
+    s_eh_len = 0;
+}
+
+static void echo_note(const char *s, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n') {
+            echo_end();
+            continue;
+        }
+        if (c == '\r')
+            continue;
+        s_eh_raw = (s_eh_raw ^ c) * 16777619u;
+        if ((c < 0x20 && c != '\t') || c == 0x7f) {
+            s_eh_ctl = (s_eh_ctl ^ '^') * 16777619u;
+            s_eh_ctl = (s_eh_ctl ^ (unsigned char)(c ^ 0x40)) * 16777619u;
+        } else {
+            s_eh_ctl = (s_eh_ctl ^ c) * 16777619u;
+        }
+        s_eh_len++;
+    }
+}
+
+/* Console task. The milliseconds since the board printed this line the last time, or -1 if it is not in the record. */
+static int64_t echo_age(const char *line, size_t len)
+{
+    uint32_t h = 2166136261u, now = (uint32_t)(esp_timer_get_time() / 1000);
+    int64_t age = -1;
+    size_t i;
+    int k;
+    for (i = 0; i < len; i++)
+        h = (h ^ (unsigned char)line[i]) * 16777619u;
+    xSemaphoreTake(s_out_lock, portMAX_DELAY);
+    for (k = 0; k < s_echo_n; k++)
+        if (s_echo[k].raw == h || s_echo[k].ctl == h) {
+            int64_t a = (int64_t)(uint32_t)(now - s_echo[k].ms);
+            if (age < 0 || a < age)
+                age = a;
+        }
+    xSemaphoreGive(s_out_lock);
+    return age;
+}
+
 /* ---- Output ---- */
 static bool s_usb_stuck;        /* a write did not fit: nobody reads the USB port (changes only under s_out_lock) */
 static size_t s_usb_ok;         /* bytes written with no failure between them, while s_usb_stuck is set */
@@ -164,8 +248,11 @@ static void out_to(bool ble, bool line, const char *s, size_t n)
     if (!n)
         return;
     xSemaphoreTake(s_out_lock, portMAX_DELAY);
-    if (line && mid_usb)
+    if (line && mid_usb) {
         out_raw("\r\n", 2);
+        echo_end();
+    }
+    echo_note(s, n);
     if (line && mid_ble && ble)
         ble_write("\n", 1);
     mid_usb = s[n - 1] != '\n';
@@ -1200,12 +1287,12 @@ static void status(void)
     strcpy(effort, s_effort);
     cap = s_cap_nusd;
     taskEXIT_CRITICAL(&s_cfg_mux);
-    say("status version=%s wifi=%s ip=%s rssi=%d key=%s busy=%d model=%s effort=%s cap=%d.%02d heap=%u psram=%u safe=%d fs=%u/%u tasks=%d speechkey=%s turns=%s saved=%s %s %s", VERSION,
+    say("status version=%s wifi=%s ip=%s rssi=%d key=%s busy=%d model=%s effort=%s cap=%d.%02d heap=%u psram=%u safe=%d fs=%u/%u tasks=%d speechkey=%s turns=%s saved=%s ignored=%u %s %s", VERSION,
         !net_has_wifi() ? "none" : net_up() ? "up" : "connecting", net_ip(ip), net_rssi(), s_key[0] ? "set" : "none", (int)s_busy, model,
         effort, (int)(cap / 1000000000), (int)(cap % 1000000000 / 10000000),
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         (int)store_safe_mode(), (unsigned)fs_used, (unsigned)fs_total, (int)s_ntasks, https_has_speech_key() ? "set" : "none",
-        s_turns_on ? "on" : "off", s_saved ? "yes" : save_available() ? "no" : "na", ble, peer);
+        s_turns_on ? "on" : "off", s_saved ? "yes" : save_available() ? "no" : "na", s_ignored, ble, peer);
     if (net_has_wifi() && !net_up() && net_last_error(err)[0])
         say("wifi: %s", err);
 }
@@ -1385,7 +1472,35 @@ typedef struct {
     size_t len;
     bool overflow;
     bool from_ble;
+    bool open;          /* USB port: /status came since the start */
+    bool told;          /* the line about the locked port was printed */
 } Input;
+
+/* Is this line the echo of the output, or a line from the USB port before /status? See "The output must not come
+ * back as input" above. Nothing is printed for an ignored line (the answer would come back too), with one exception. */
+static bool input_refused(Input *in)
+{
+    const char *l = in->line;
+    int64_t age = echo_age(l, in->len);
+    if (age >= 0 && age <= ECHO_MS) {
+        s_ignored++;
+        return true;
+    }
+    if (in->from_ble || in->open)
+        return false;
+    if (strcmp(l, "/stop") == 0 || strcmp(l, "/halt") == 0 || strcmp(l, "/turns off") == 0)
+        return false;
+    if (strcmp(l, "/status") == 0 && age < 0) {
+        in->open = true;
+        return false;
+    }
+    s_ignored++;
+    if (!in->told) {            /* one time only: if this line comes back, it is ignored without an answer */
+        in->told = true;
+        say_usb("error: send /status first. After a start, the board ignores the other lines from the USB port until this command comes");
+    }
+    return true;
+}
 
 static void feed(Input *in, const char *buf, int n)
 {
@@ -1406,6 +1521,8 @@ static void feed(Input *in, const char *buf, int n)
         in->line[in->len] = 0;
         if (in->overflow) {
             say("error: line too long (limit %d bytes)", LINE_CAP - 1);
+        } else if (in->len && input_refused(in)) {
+            /* nothing */
         } else if (in->from_ble && strncmp(in->line, "/save", 5) == 0 && (in->line[5] == 0 || in->line[5] == ' ')) {
             say("error: /save works on the USB port only");     /* it changes where the keys are for a long time */
         } else if (in->len && in->line[0] == '/' && !for_agent(in->line)) {
@@ -1447,6 +1564,10 @@ static void console_task(void *arg)
             feed(&ble, buf, n);
         if (!ble_ready())       /* the device is gone: half a line from it must not join its next line */
             ble.len = 0;
+        /* No USB host (the cable is out, or the board has only a power supply): the next computer gives the port its
+         * first settings again, with echo, so the port is locked again. */
+        if (usb.open && !usb_serial_jtag_is_connected())
+            usb.open = false;
         while (ble_event(note, sizeof note))
             say_usb("%s", note);
         memset(buf, 0, sizeof buf);

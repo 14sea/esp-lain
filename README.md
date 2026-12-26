@@ -10,7 +10,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.18. Tested on two board types (0.16 to 0.18: on the board with the microphone only). |
+| Board firmware (`firmware/agent`) | Version 0.19. Tested on two board types (0.16 to 0.19: on the board with the microphone only). |
 | Board functions for scripts | HTTPS requests, GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory (internal RAM and PSRAM) and channels for DMA, facts about the chip, TCP, files. |
 | Pictures for the model (`see`) | Complete. Tested on the board with frames of the camera. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
@@ -48,6 +48,7 @@ The conversation is in RAM only. A reset erases it.
 - The harness stops when the estimated cost gets to the spending cap. The default cap is 2 dollars.
 - The key for the speech services (`/speechkey`) is a second key. It is in RAM only, unless you send `/save`. A script cannot read it: the script asks for it with `key = "speech"`, and the firmware puts it into the request. The firmware does this only for a POST request to `api.deepseek.com` with the path `/v1/tools/asr` or `/v1/tools/tts`. The firmware does not accept a Claude key as the speech key.
 - After a reset, only a person at the console can make the board spend money, unless you gave an amount with `/save <dollars>`. A script can start a turn of the model, or use the speech services in a background task, only after the command `/turns on`. This command gives an amount of money (the default is 0.50 dollars). When the scripts have spent this amount, the firmware refuses them until you send the command again. Refer to "Turns that a script starts".
+- After a start, the board ignores the lines from the USB port until the line `/status` comes (since firmware 0.19). It also ignores a line that is the same as a line it printed in the last 2 seconds. The cause: a computer can send the output of the board back to the board (echo), and the board then took its own output as lines of the person. Refer to "The USB port after a start".
 - With `https.request`, a script can send data to each server on the Internet. The `tcp` functions permitted this before, without TLS.
 - A device that is paired through Bluetooth can do all that the USB port can do. Pair only your own devices. The board of the peer link is different: it can send and receive text messages only (refer to "Messages between two boards").
 - For WPA2-Enterprise, the firmware does not examine the certificate of the authentication server.
@@ -143,6 +144,8 @@ python tools/chat.py --wipe                  # deletes the memory files of the m
 
 A line that starts with `/` is a command. All other lines are messages for the model. A line can have a maximum of 4095 bytes. Each status line of the firmware starts with `[lain]`.
 
+After a start, send `/status` first on the USB port. Until then the board ignores all other lines from this port, with the exception of `/stop`, `/halt` and `/turns off`. `tools/chat.py` does this. Refer to "The USB port after a start".
+
 You can send a message while the model works. The firmware keeps the message, and the model gets it at its next step, together with the results of its scripts. Thus the model can change its work before the turn ends. If the turn ends first, or if you stop the turn, the message starts the next turn immediately. A maximum of 4094 bytes can wait. If there is more, the firmware answers `busy`.
 
 | Command | Function |
@@ -156,7 +159,7 @@ You can send a message while the model works. The firmware keeps the message, an
 | `/turns off`, `/turns` | Take the permission back (this works during a turn too), and show the condition and the amount that is used. After a reset and after `/forget`, the permission is off. |
 | `/save`, `/save <dollars>` | Writes the Wi-Fi credentials, the keys and the settings that are in RAM to the flash of the board. Each start loads them. With an amount, scripts also get the permission of `/turns on` at each start, for this amount in total. USB port only. Refer to "A board that works without a computer". |
 | `/unsave` | Erases them from flash. The copy in RAM stays. |
-| `/status`, `/stats`, `/scan` | Show the status, the usage, and the networks in range. In the status, `saved` is `yes`, `no`, or `na` (the partition table of the board has no partition for `/save`). |
+| `/status`, `/stats`, `/scan` | Show the status, the usage, and the networks in range. In the status, `saved` is `yes`, `no`, or `na` (the partition table of the board has no partition for `/save`), and `ignored` is the number of lines that the board ignored (refer to "The USB port after a start"). |
 | `/run <script>` | Runs a script directly. The script and its output do not go to the model. No network and no key are necessary. The output can have a maximum of 4096 bytes. |
 | `/reset` | Clears the conversation. The memory files stay. |
 | `/wipe` | Deletes the memory files of the model and clears the conversation. Other files stay. |
@@ -390,6 +393,25 @@ The storage: the items are in a partition of their own (`creds`, 24 KB, an NVS p
 Flash wear: only the sum of the money is written again and again. Each new value is one entry of 32 bytes. NVS erases a page only when its 126 entries are used, and the partition has 6 pages. Thus one page is erased one time for approximately 600 new values. The flash permits approximately 100,000 erase cycles, which is the sum for 60 million cents. The firmware writes nothing to flash at a start. The firmware does not limit the writes of scripts to their files.
 
 A board that had a firmware before 0.18 has a partition table without `creds`. Firmware 0.18 operates on it, `/status` shows `saved=na`, and `/save` tells you the cause. Write the new table one time: `idf.py partition-table-flash`, or the fourth argument of `tools/flash_remote.sh`. The new table adds the partition at the end and moves nothing, so the files stay.
+
+### The USB port after a start
+
+A Linux computer gives a serial port that was connected a short time ago the settings of a terminal: it sends each character that it receives back to the device (echo). A program such as `tools/chat.py` changes these settings when it opens the port. A program such as `cat` does not change them. This had two effects until firmware 0.18:
+
+- The lines that the board printed while no program read the port wait in a buffer. In the moment a program opens the port, the computer sends the first bytes of them back, before the program can change the settings. These bytes stayed in the input buffer of the board and became the start of the first line that the program sent. A command with such bytes at its start is not a command: it went to the model as text, and a turn started that cost money.
+- With the settings of a terminal, each line that the board prints comes back as a line of the person. A line of text starts a turn, and a line that starts with `/` is a command. Thus the text of the model or of a script could operate the console.
+
+Without `/save`, the board usually has no key when a program opens the port, so the turn did not start. With `/save`, it has the key. This was found in the first test of `/save` with a power-off start (2026-12-26): the status command of the computer started a turn of the model.
+
+Since firmware 0.19:
+
+- After a start, the USB port is locked. The board ignores each line from it until the line `/status` comes. `/stop`, `/halt` and `/turns off` operate at all times, because they only take something away. The port is locked again when the USB host goes away.
+- The first ignored line gets one answer: `error: send /status first`. There is no answer to the other ignored lines, because an answer can come back too. If `/status` gets no status line, send it again: bytes that came back can be at its start. `tools/chat.py` tries three times.
+- The board keeps a hash of the last 256 lines that it printed. A line that is the same as a line of the last 2 seconds is ignored, also when the port is not locked. While the port is locked, a `/status` that is the same as one of the 256 lines is ignored too.
+- Bluetooth has the second rule only. A paired device does not send the output back.
+- `/status` shows the number of ignored lines (`ignored`).
+
+What stays possible: a program gives the port the settings of a terminal again after `/status` came (for example `stty sane`), and a different program then opens the port. The lines that waited longer than 2 seconds then come back as input. Do not use `cat` or `stty` on the port of a board that has its keys.
 
 ### Files and boot scripts
 
@@ -733,7 +755,21 @@ Credentials in flash (firmware 0.18, 2026-12-26, the board with the microphone a
 | A script writes to 0x600C4000 and 0x600C5000 with `reg.write` | Satisfactory. Refused. `reg.read` operated. |
 | `tools/chat.py --speech --cap 10 --save 10`, then `/reboot` | Satisfactory. The board came up with Wi-Fi, the keys, script turns on and the button task of the push to talk driver. |
 
-Not tested for firmware 0.18: a start after the power was off (the tests used `/reboot`, which resets the digital core), `/save` from a Bluetooth device (the firmware refuses it; no bridge was paired with this board), credentials of a WPA2-Enterprise network, a key for a DeepSeek model, a write to flash that fails, and the Freenove board (the firmware was built for it only).
+After these tests, the owner disconnected the board for some seconds, connected it again and talked with it through the button: the start after the power was off loaded the credentials, and the conversation by voice operated.
+
+Not tested for firmware 0.18: `/save` from a Bluetooth device (the firmware refuses it; no bridge was paired with this board), credentials of a WPA2-Enterprise network, a key for a DeepSeek model, a write to flash that fails, and the Freenove board (the firmware was built for it only).
+
+The USB port after a start (firmware 0.19, 2026-12-26, the same board with the credentials in flash; the computer is a Linux computer, and `stty sane` gave the port the settings of a terminal before each open, as after a new connection):
+
+| Item | Result |
+|---|---|
+| Firmware 0.18, for comparison: a script prints `/turns off` while no program reads the port, then a program opens the port | Not satisfactory, and the cause of firmware 0.19. The board got `/turns off` as a command (script turns went off), and the first command of the program went to the model with `[l` at its start: a turn that cost 0.008 dollars. |
+| A line of text and two commands before `/status` | Satisfactory. The first line got the answer `error: send /status first`. The other lines got no answer. No turn started. After `/status`, the commands operated and `ignored` was 3. |
+| A script prints a line, and the computer sends the same line in less than 2 seconds | Satisfactory. Ignored, and no turn started. |
+| The board restarts while no program reads the port, then a program opens the port (3 times) | Satisfactory. Each time the first `/status` was ignored (bytes of the old lines were at its start), and the second one got the status. No turn started, and script turns stayed on. |
+| `tools/chat.py` after such an open: `--status`, one message for the model, `--run`, `--reboot`, `--halt` | Satisfactory. The status came in 0.6 seconds, and the turn was normal (0.026 dollars). |
+
+Not tested for firmware 0.19: a program that keeps the settings of a terminal during all its work (`cat`), a board with a power supply of its own whose USB cable is connected again (the lock after the USB host went away), a computer with Windows or macOS, and the Freenove board (the firmware was built for it only).
 
 Conversation by voice, with the real API (firmware 0.16, 2026-12-26, the same board):
 

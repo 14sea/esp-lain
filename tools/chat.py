@@ -192,10 +192,12 @@ class Board:
         return got
 
     def status(self):
-        # Two tries: when nobody read the USB port for some time, the output buffer of the board is full of old lines,
+        # More than one try: when nobody read the USB port for some time, the output buffer of the board is full of old lines,
         # and the board drops the first answer while this program starts to empty the buffer.
-        for _ in range(2):
-            for line in self.ask("/status", "status "):
+        # Since firmware 0.19 there is one more cause: the computer can send the first bytes of the old lines back to
+        # the board in the moment the port opens. They join the first /status, and the board ignores that line.
+        for timeout in (2.0, 5.0, 5.0):
+            for line in self.ask("/status", "status ", timeout=timeout):
                 if line.startswith("status "):
                     return dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
         return None
@@ -427,6 +429,7 @@ def main():
         print(got[-1] if got else "the board did not answer")
         return
     if args.reboot:
+        b.status()      # since firmware 0.19, the USB port of the board takes other commands only after /status
         b.ask("/reboot", "restarting")
         time.sleep(2)
         st = None
