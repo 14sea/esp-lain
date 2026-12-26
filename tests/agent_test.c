@@ -1358,13 +1358,24 @@ static void test_spend(void)
         cost = st.spent_nusd - 7000000;
         CHECK(cost > 0 && st.other_nusd == 7000000);
         CHECK(strstr(A->meter, "(with $0.0070 from scripts)") != NULL);
+        CHECK(strstr(A->meter, " of $2.00 |") != NULL);         /* a cap in full cents has two decimal places */
         /* a cap for one turn: the turn does not start at this amount, and starts again with the usual cap */
         ag_set_cap(A, st.spent_nusd);
         net_reset(1000);
         net_add(r1);
         events[0] = 0;
         CHECK(ag_turn(A, "q", 1) < 0 && net.opens == 0 && strstr(events, "spending cap reached") != NULL);
+        /* a cap that is not a full number of cents shows four decimal places, in the error and in the status line */
+        ag_set_cap(A, 1234500000LL);
+        net_reset(1000);
+        net_add(r1);
+        CHECK(ag_turn(A, "q", 1) == 0 && strstr(A->meter, " of $1.2345 |") != NULL);
+        ag_set_cap(A, st.spent_nusd - 5000);
+        events[0] = 0;
+        CHECK(ag_turn(A, "q", 1) < 0 && strstr(events, "spending cap reached ($0.0") != NULL && strstr(events, "); no more") != NULL);
         ag_set_cap(A, cap);
+        net_reset(1000);
+        net_add(r1);
         CHECK(ag_turn(A, "q", 1) == 0 && net.opens == 1);
         ag_set_cap(A, 0);
         CHECK(A->cfg.spend_cap_nusd == 2000000000LL);

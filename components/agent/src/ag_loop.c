@@ -353,6 +353,17 @@ void ag_set_cap(ag_Agent *A, int64_t nusd)
     A->cfg.spend_cap_nusd = nusd > 0 ? nusd : 2000000000LL;
 }
 
+/* The cap in dollars: "2.00"; "0.2259" when it is not a full number of cents (a cap for one turn that the platform
+ * set), so that a total below the cap never shows as a total above it. Writes into dst, returns dst. */
+static const char *capfmt(char *dst, size_t cap, int64_t nusd)
+{
+    if (nusd % 10000000 == 0)
+        snprintf(dst, cap, "%d.%02d", (int)(nusd / 1000000000), (int)(nusd % 1000000000 / 10000000));
+    else
+        snprintf(dst, cap, "%d.%04d", (int)(nusd / 1000000000), (int)(nusd % 1000000000 / 100000));
+    return dst;
+}
+
 /* 1234 → "1.2k"; write into dst, return dst */
 static const char *kfmt(char *dst, size_t cap, int64_t n)
 {
@@ -367,7 +378,7 @@ static const char *kfmt(char *dst, size_t cap, int64_t n)
 
 static void account(ag_Agent *A, const ag_Reply *r, int64_t ms)
 {
-    char a[16], b[16], c[16], d[16], other[48] = "";
+    char a[16], b[16], c[16], d[16], e[24], other[48] = "";
     int64_t cost = r->in_tokens * A->cfg.price_in + r->out_tokens * A->cfg.price_out + r->cache_read * A->cfg.price_cache_read +
                    r->cache_write * A->cfg.price_cache_write;
     A->st.requests++;
@@ -383,12 +394,12 @@ static void account(ag_Agent *A, const ag_Reply *r, int64_t ms)
                  (int)(A->st.other_nusd % 1000000000 / 100000));
     snprintf(A->meter, sizeof A->meter,
              "[harness] request %d | context %s tokens in %d messages | this request: input %s (%s from cache), output %s | "
-             "cost $%d.%04d, total $%d.%04d%s of $%d.%02d | %d.%d s | memory: context %lu KB, script %lu KB",
+             "cost $%d.%04d, total $%d.%04d%s of $%s | %d.%d s | memory: context %lu KB, script %lu KB",
              A->st.requests, kfmt(a, sizeof a, A->st.context_tokens), A->nmsg,
              kfmt(b, sizeof b, r->in_tokens + r->cache_read + r->cache_write), kfmt(c, sizeof c, r->cache_read),
              kfmt(d, sizeof d, r->out_tokens), (int)(cost / 1000000000), (int)(cost % 1000000000 / 100000),
              (int)(A->st.spent_nusd / 1000000000), (int)(A->st.spent_nusd % 1000000000 / 100000), other,
-             (int)(A->cfg.spend_cap_nusd / 1000000000), (int)(A->cfg.spend_cap_nusd % 1000000000 / 10000000), (int)(ms / 1000),
+             capfmt(e, sizeof e, A->cfg.spend_cap_nusd), (int)(ms / 1000),
              (int)(ms % 1000 / 100), (unsigned long)(A->ctx_bytes / 1024), (unsigned long)(sal_memused(A->S) / 1024));
 }
 
@@ -566,8 +577,8 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
     A->aborted = 0;
     /* Before the sentence is stored: at the cap, each new try would add it to the conversation again. */
     if (A->st.spent_nusd >= A->cfg.spend_cap_nusd) {
-        ag_eventf(A, AG_EV_ERROR, "spending cap reached ($%d.%02d); no more requests", (int)(A->cfg.spend_cap_nusd / 1000000000),
-                  (int)(A->cfg.spend_cap_nusd % 1000000000 / 10000000));
+        char capbuf[24];
+        ag_eventf(A, AG_EV_ERROR, "spending cap reached ($%s); no more requests", capfmt(capbuf, sizeof capbuf, A->cfg.spend_cap_nusd));
         return -1;
     }
     if (A->nmsg == 0 && build_sysprompt(A) < 0) {       /* a new conversation starts here */
@@ -599,8 +610,8 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
         int has_tools, unsay, rc;
 
         if (A->st.spent_nusd >= A->cfg.spend_cap_nusd) {
-            ag_eventf(A, AG_EV_ERROR, "spending cap reached ($%d.%02d); no more requests", (int)(A->cfg.spend_cap_nusd / 1000000000),
-                      (int)(A->cfg.spend_cap_nusd % 1000000000 / 10000000));
+            char capbuf[24];
+            ag_eventf(A, AG_EV_ERROR, "spending cap reached ($%s); no more requests", capfmt(capbuf, sizeof capbuf, A->cfg.spend_cap_nusd));
             return -1;
         }
         t0 = A->cfg.now_ms(A->cfg.plat_ud);

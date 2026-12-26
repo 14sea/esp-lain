@@ -46,7 +46,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.16"
+#define VERSION "0.17"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
