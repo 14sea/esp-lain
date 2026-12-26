@@ -419,6 +419,21 @@ What stays possible: a program gives the port the settings of a terminal again a
 - `fs.write` first writes a temporary file and then replaces the old file. A loss of power does not damage the old file.
 - Each file with the name `boot/<name>.lua` runs when the script state starts, in the sequence of the names. Each one has a time limit of 5 seconds. An error in one boot script does not stop the others.
 
+### A font for Chinese text
+
+The firmware has no font and no display driver. `tools/mkfont.py` makes one font file from a bitmap font, and a script on the board draws text with it. The font is not a part of esp-lain: the license of the font applies to the file.
+
+```
+python tools/mkfont.py make wenquanyi_9pt.pcf out/font/cjk12.bin     # needs Pillow
+python tools/mkfont.py show out/font/cjk12.bin "玲音 lain"            # prints the text as dots
+python tools/files.py push out
+```
+
+- The file contains ASCII, Latin-1, punctuation, kana, bopomofo, the full-width forms, and all Chinese characters from U+4E00 to U+9FFF (Simplified and Traditional). Each character is a record of 25 bytes: the width, then 12 columns of 12 rows. The comment at the start of `tools/mkfont.py` gives the format.
+- The test used the 12-pixel font of WenQuanYi Bitmap Song (the file `wenquanyi_9pt.pcf` of the Debian package `xfonts-wqy`; GPL 2 with the font exception). The file has 561,438 bytes and 21,947 characters. 21 characters lost dots at the edge of the 12 rows (for example the lowest row of `g`).
+- `fs.read` of one record at a large offset took 73 ms on the board, because SPIFFS is slow to find a position in a large file. A script copied the full file into one PSRAM block in 1.65 seconds (`fs.read` in pieces of 32,768 bytes, `dma.write`). `dma.read` of one record from the block took 0.16 ms.
+- `tools/files.py push` moved the file to the board in 91 seconds.
+
 ### Memory of the model
 
 The model keeps what it must know later in files in flash.
@@ -781,6 +796,29 @@ Conversation by voice, with the real API (firmware 0.16, 2026-12-26, the same bo
 | `/turns on 0.30`, then a `/run` script calls `turn.start` with a Chinese sentence | Satisfactory. The turn started, the model answered with one sentence of 44 Chinese characters, the function from `turn.on_reply` got the sound and played it, and the last line was `script turn: done` after 15.6 seconds (3.2 seconds for the model). The cost was 0.0313 dollars: 0.0271 for the model and 0.0041 for the speech. The status line of the harness showed the amount of `/turns on` as the cap of that turn. After the turn, the speaker was off. |
 | `/turns on 10`, then a person holds the boot button and speaks Chinese (4 sentences, 5 requests, 0.048 dollars, of which 0.007 dollars for speech) | Satisfactory. The speech to text service gave the correct text for each sentence, in simplified characters. The model answered in Traditional Chinese, and each turn ended with the spoken answer: 7 to 16 seconds from the recognized text to the end of the playback, of which 1 to 3 seconds for the model. The person asked two times if the model could hear. The model then read the task log by itself, found no error, and told the person to press the volume button. After that the person said that the answer was audible. |
 
+Chinese text on the display (firmware 0.19, 2026-12-26, the same board; the display is an SSD1306 with 128 x 32 pixels). The font file of "A font for Chinese text" was on the board. The model made no sound and did not use the speech services:
+
+| Item | Result |
+|---|---|
+| The model gets the task in one message: the format of the font file, the three measured times, and what the person wants to see (the condition, the sentence that the speech to text service heard, the answer page after page in step with the speech, an error as text; the voice must operate when the font is absent or the display code fails) | Satisfactory as far as examined without a person. 21 requests, 0.94 dollars. The model wrote `lib/cjk.lua` (a background task copies the font into PSRAM in steps, UTF-8 text at a pixel position, line breaks that do not put a punctuation mark at the start of a line, pages of two lines) and changed its push to talk script: one status line of 8 rows and two lines of 12 rows. Each piece of speech gives its pages a part of its playing time. It examined its work with the frame buffer printed as dots, and it reported what it did not test. |
+| After a hardware reset, without the model | Satisfactory. The boot script loaded the drivers, the font was in PSRAM, the amplifier pins were low and the I2S units were off. The frame buffer showed the status line and "按住 BOOT 鍵說話" with correct characters. |
+| A person looks at the display during a conversation | Not done at the time of this text. |
+
+The times of a conversation by voice (the same board and date; three questions, 0.055 dollars, of which 0.020 dollars for speech). There was no sound: the test replaced the two speaker functions by functions that wait for the time of the sound. The "recording" was the sound of the question from the text to speech service (24,000 Hz; a real recording has 31 KB for each second, this one 48 KB). Time 0 is the release of the button:
+
+| Step | Self-introduction (answer of 86 characters) | "1 + 1" (answer of 7 characters) | Bluetooth in 3 to 4 sentences (answer of 96 characters) |
+|---|---|---|---|
+| Speech to text (71 KB, 77 KB, 138 KB) | 1.2 s | 1.2 s | 1.8 s |
+| The model, from `turn.start` to the reply function (one request, with a new TLS connection each time) | 3.7 s | 1.9 s | 3.1 s |
+| Text to speech for the first piece (6.5 s, 1.6 s and 10.9 s of sound) | 3.2 s | 1.9 s | 7.0 s |
+| From the release of the button to the first sound | 8.4 s | 5.2 s | 12.2 s |
+| Pause between the first piece and the second piece | 0.1 s | (one piece) | 0.1 s |
+
+- The speech services sent and received approximately 100 KB each second in the two directions. The round trip to that server took 50 to 70 ms, and the TCP windows of the firmware have 5760 bytes: 5760 bytes in 55 ms are 105 KB each second. So the windows are the probable limit. This was not examined with larger windows.
+- A new TLS connection to the API of the model took 1.3 seconds (`https.open`), and each of the three turns needed one, because the harness keeps a connection for 30 seconds only.
+- The script of the model cuts the answer into pieces of a maximum of 180 bytes. The first sound comes after the service has sent the full first piece, so a long first piece gives a long wait.
+- The display code did not make a pause: the step from one piece to the next took 0.1 second.
+
 The paths of firmware 0.16 that have to do with money and with a stop, with the real API (2026-12-26, the same board, 0.14 dollars, of which 0.04 dollars for speech). In these tests the function from `turn.on_reply` made one text to speech request and printed the result. It played no sound.
 
 | Item | Result |
@@ -1058,6 +1096,7 @@ We did not test these items:
 | `tests/` | The script tests (`*.lua`), the C interface test, the harness test, and `run.sh`. |
 | `tools/chat.py` | The program on the host computer that sends the credentials, shows the conversation and runs scripts. |
 | `tools/files.py` | Copies the files in the flash of the board to a directory on the host computer, and back. |
+| `tools/mkfont.py` | Makes a font file for a small display from a bitmap font (for Chinese text), and shows text with such a file. |
 | `tools/relay.py` | The relay between a serial port and a TCP port, for a board on a different computer. |
 | `tools/flash_remote.sh` | Writes the firmware to a board on a different computer through SSH. |
 | `wifi.example.txt` | An example of the Wi-Fi file. |
