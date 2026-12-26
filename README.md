@@ -10,7 +10,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.20. Tested on two board types (0.16 to 0.20: on the board with the microphone only). |
+| Board firmware (`firmware/agent`) | Version 0.21. Tested on two board types (0.16 to 0.20: on the board with the microphone only). |
 | Board functions for scripts | HTTPS requests, GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory (internal RAM and PSRAM) and channels for DMA, facts about the chip, TCP, files. |
 | Pictures for the model (`see`) | Complete. Tested on the board with frames of the camera. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
@@ -18,7 +18,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 | Background tasks | Complete. Tested on the board. |
 | Conversation through Bluetooth LE | Complete. Tested with a second ESP32-S3 board as the bridge. Not tested with a telephone. |
 | Bridge firmware (`firmware/blebridge`) | Version 0.3. |
-| Messages between two boards through Bluetooth LE (the peer link) | Complete. Tested with two boards. |
+| Messages and blocks of data between two boards through Bluetooth LE (the peer link) | Complete. Tested with two boards. Blocks of data and `/peer on always`: since firmware 0.21. |
 | Credentials in flash, for a board that works without a computer (`/save`) | Complete (firmware 0.18). It is an option, and it is off until you send the command. Tested on the board. |
 | Speech services for scripts, and turns that a script starts | Complete (firmware 0.16). The model made the drivers for conversation by voice itself. Tested on the board with a person who spoke Chinese. |
 
@@ -50,7 +50,7 @@ The conversation is in RAM only. A reset erases it.
 - After a reset, only a person at the console can make the board spend money, unless you gave an amount with `/save <dollars>`. A script can start a turn of the model, or use the speech services in a background task, only after the command `/turns on`. This command gives an amount of money (the default is 0.50 dollars). When the scripts have spent this amount, the firmware refuses them until you send the command again. Refer to "Turns that a script starts".
 - After a start, the board ignores the lines from the USB port until the line `/status` comes (since firmware 0.19). It also ignores a line that is the same as a line it printed in the last 2 seconds. The cause: a computer can send the output of the board back to the board (echo), and the board then took its own output as lines of the person. Refer to "The USB port after a start".
 - With `https.request`, a script can send data to each server on the Internet. The `tcp` functions permitted this before, without TLS.
-- A device that is paired through Bluetooth can do all that the USB port can do. Pair only your own devices. The board of the peer link is different: it can send and receive text messages only (refer to "Messages between two boards").
+- A device that is paired through Bluetooth can do all that the USB port can do. Pair only your own devices. The board of the peer link is different: it can send and receive text messages and blocks of data only (refer to "Messages between two boards").
 - For WPA2-Enterprise, the firmware does not examine the certificate of the authentication server.
 - A picture that a script gives to the model with `see` goes to the API provider, as all the conversation does. The camera of the board has no light that shows when a script reads a frame. Tell the persons who can be in front of the camera.
 - Git ignores the `secret/` directory. Do not publish its contents.
@@ -172,7 +172,8 @@ You can send a message while the model works. The firmware keeps the message, an
 | `/ble forget` | Deletes all pairings and closes the connection. USB port only. |
 | `/ble pair` | Lets devices pair again after too many failed pairings. USB port only. |
 | `/peer` | Shows the status of the peer link. |
-| `/peer on`, `/peer off` | Switch the peer link on and off. After a reset, the link is off. |
+| `/peer on`, `/peer off` | Switch the peer link on and off. After a reset, the link is off, unless you sent `/peer on always`. |
+| `/peer on always` | Switches the peer link on, also after each reset (since firmware 0.21). `/peer off` ends this. USB port only. |
 | `/peer accept`, `/peer pair`, `/peer code <code>` | Pair two boards. Refer to "Messages between two boards". USB port only. |
 | `/peer forget` | Deletes the pairing of the peer link. USB port only. |
 
@@ -559,7 +560,7 @@ The key store of ESP-IDF v5.3.2 has a defect. If a device that has an entry in t
 
 ## Messages between two boards
 
-Two esp-lain boards can send text messages to each other through Bluetooth LE. This is the peer link. Each board has its own model and its own owner commands. The link carries data only.
+Two esp-lain boards can send text messages and blocks of data to each other through Bluetooth LE. This is the peer link. Each board has its own model and its own owner commands. The link carries data only.
 
 ### Rules
 
@@ -570,7 +571,7 @@ Two models agreed on these rules in a test (refer to `TODO.md`, section F). The 
 | Text only: UTF-8 without control characters (line feed, carriage return and tab are permitted) | Firmware, on the sender and on the receiver |
 | A message has a maximum of 512 bytes. A longer message is refused or dropped, not cut. | Firmware |
 | A rate limit for each direction: 10 messages at once, then 2 for each second | Firmware |
-| The link is off after each start. Only the owner switches it on (`/peer on`). A script cannot. | Firmware |
+| The link is off after each start. Only the owner switches it on (`/peer on`). A script cannot. The owner can also make it stay on after each start (`/peer on always`, USB port only). | Firmware |
 | A message waits in a queue (8 messages) until a script reads it. It starts no script and no request to the API. | Firmware |
 | `peer.recv()` puts `[peer] ` before each line, so the text cannot look like a line of the harness or of the person | Firmware |
 | The protocol has no commands: no reset, no file access, no access to credentials or to the conversation | Firmware |
@@ -580,12 +581,38 @@ Two models agreed on these rules in a test (refer to `TODO.md`, section F). The 
 
 One board is the listener, the other one is the caller. The caller is the Bluetooth central: it looks for the listener and connects. The two boards keep these roles.
 
-1. Send `/peer accept` on the USB port of the first board. It waits 60 seconds.
+1. Send `/peer accept` on the USB port of the first board. It waits 60 seconds. This board becomes the listener. Blocks of data go at a similar speed in the two directions, but a text message from the listener to the caller is faster than one in the other direction (refer to "How the link uses the radio").
 2. Send `/peer pair` on the USB port of the second board. It looks for the first board.
 3. The first board shows a 6-digit code on its USB port. Send `/peer code <code>` on the USB port of the second board.
 4. The two boards report `peer: paired` and `peer: link to ... is up`. The link is on until the subsequent reset.
 
 After a reset, send `/peer on` on each of the two boards. The keys are in flash (NVS), so no code is necessary. `tools/chat.py` without a message sends each line that you type to the board unchanged, so you can type these commands there.
+
+### A link that is on after each start
+
+Two boards that work without a computer cannot get `/peer on` after a start. For them, send `/peer on always` on the USB port of each board, one time (since firmware 0.21). The firmware keeps this setting in flash (NVS), and from then on the link is on after each start.
+
+- `/peer on` and `/peer off` are as before. `/peer off` also ends the setting: the link is then off after the subsequent start too.
+- `/peer on always` operates on the USB port only, as `/save`: a line that came through Bluetooth cannot change what the board does at each start.
+- `/peer forget` and `/ble forget` delete the setting together with the pairing.
+- `/peer` shows the setting ("after a start the link is on").
+- The setting does not need `/save`, and it stores no credentials. A board that only gives a service to the other board (a camera, for example) needs no Wi-Fi and no key.
+
+### Blocks of data
+
+A text message is small and slow on purpose: 512 bytes, and 2 messages for each second. It is correct for words between two models. It is not correct for a picture. Thus the link also carries blocks of data (since firmware 0.21).
+
+| Rule | Where |
+|---|---|
+| A block has 1 to 262144 bytes of any value (the same maximum as one picture for the model). No base64 is necessary. | Firmware, on the sender and on the receiver |
+| One complete block waits for a script. A newer block replaces a block that no script read. | Firmware |
+| A limit for each direction: 262144 bytes at once, then 4096 for each second | Firmware, on the sender and on the receiver |
+| Bluetooth carries the frames of a block without errors and in the correct sequence while the connection is up. The other board gives no answer for a block: `peer.send_data` does not tell you that a script there read it. | Bluetooth |
+| A block is data only. It starts no script and no request to the API. | Firmware |
+| A board with a firmware before 0.21 ignores blocks. Each board tells the other one what it can do when the link comes up, and `peer.send_data` refuses to send to a board that did not say that it takes blocks. | Firmware |
+| A block is data from a different device. The model does not `load()` it. | Help text of the function |
+
+A block has no name. Say with a text message what the block is, or put a header at the start of the block. The memory for a block is in PSRAM and has the size of the block.
 
 ### Script functions
 
@@ -593,7 +620,9 @@ After a reset, send `/peer on` on each of the two boards. The keys are in flash 
 |---|---|
 | `peer.send(text)` | Sends one message. Returns the sequence number, or `nil` and a message. |
 | `peer.recv([timeout_ms [, raw]])` | Takes the oldest message from the queue, or waits for one. Returns the text and the sequence number, or `nil`. With `raw`, the text has no `[peer] ` marks: a script that reads numbers from the text can use this. |
-| `peer.info()` | Returns a table: `paired`, `role`, `on`, `connected`, `waiting`, `received`, `dropped`, `sent`. |
+| `peer.send_data(data)` | Sends one block of data (a string of 1 to 262144 bytes). Returns the sequence number of the block, or `nil` and a message. The time limit of the script counts: a large block takes seconds. |
+| `peer.recv_data([timeout_ms])` | Takes the block that waits, or waits for one. Returns the data and the sequence number, or `nil`. |
+| `peer.info()` | Returns a table: `paired`, `role`, `on`, `connected`, `waiting`, `received`, `dropped`, `sent`. For blocks: `data_ok` (the link is up and the other board takes blocks), `data_waiting` (the bytes of the block that waits, 0 if there is none), `data_received`, `data_dropped`, `data_sent`. |
 
 A model reads the messages only in a turn that a person started, or a background task of the board reads them. Thus two boards cannot make each other spend money.
 
@@ -603,15 +632,21 @@ A model reads the messages only in a turn that a person started, or a background
 - The peer link has a service of its own. The firmware accepts writes to it only from the board of the peer link, on its encrypted connection, while the link is on.
 - The board of the peer link never gets the console connection. Its keys are correct, so the firmware examines its address when it connects and again after the encryption.
 - A new pairing is possible only in the 60 seconds after `/peer accept` and `/peer pair`. If one board loses its keys, the other one switches the link off and tells the owner. It does not pair again by itself.
-- The commands that change the pairing operate on the USB port only.
+- The commands that change the pairing operate on the USB port only. `/peer on always` also does.
+- With `/peer on always`, the link is on after each start, and nobody must be there. This is a decision of the owner for a pair of boards that work alone. The other board can then send text and blocks at all times. They wait for a script, and they start nothing.
+- A block can have each value in each byte. The firmware does not examine it. A script that reads a block must examine it as it examines text from the other board: its length, its type, and a checksum if the two scripts agreed on one.
 
 A message from the other board is input from a different device. The rules in the system prompt decrease the risk that the model obeys such a message, but a prompt is not a lock. Switch the link on only for a board that you trust.
 
 ### How the link uses the radio
 
 - The connection interval is 50 ms to 100 ms, the same as for the console connection.
-- While the link is on and down, the caller looks for the listener for 4 seconds in each 15 seconds, and during these 4 seconds for 20 ms in each 100 ms. The effect on Wi-Fi was not measured.
+- While the link is on and down, the caller looks for the listener for 4 seconds at a time, and during these 4 seconds for 20 ms in each 100 ms. The first 6 tries after the link was up (or after `/peer on`) come 3 seconds one after the other, the subsequent ones each 15 seconds (since firmware 0.21; before, each 15 seconds).
 - The listener advertises until the caller is connected, also while a console device is connected.
+- After a reset of one board or of the two, a link with `/peer on always` was up again after 7 to 23 seconds (10 resets). The listener keeps the old connection for 4 seconds after a reset of the caller, so the first try of the caller fails then.
+- A text message from the caller to the listener is one write with a response for each frame: 512 bytes took approximately 0.6 second. From the listener to the caller, 16 messages of 512 bytes took 3.1 seconds, which is the rate limit.
+- A block goes without a response for each frame, in the two directions: 5300 bytes arrived 0.6 second after the call, 15000 bytes after 2.4 seconds, and 60000 bytes after 4.5 to 6.5 seconds (9 to 13 KB for each second).
+- Wi-Fi during blocks, measured on the board that received them: 6 HTTPS requests (17 KB each) took 1.3 seconds each, the same as with no blocks, and 40 pings had no loss.
 
 ## A board on a different computer
 
@@ -841,6 +876,41 @@ The times with these two changes (three questions, 0.057 dollars, of which 0.021
 | The longest pause between two pieces | 0.9 s (after a first piece of 5 characters) | (one piece) | 0.1 s |
 
 After this test, the owner talked with the board through the button and reported no problem. The times of that conversation were not measured. The numbers above are from one run for each question, and the answers of the model were not the same as before the changes.
+
+A camera on a second board (firmware 0.20, then 0.21; 2026-12-26). The owner wants that each board with esp-lain can give services to other esp-lain boards. The board with the microphone has no camera. The second board has a camera (OV2640) and the driver that its model made on 2026-12-10. The two boards are paired for the peer link; the board with the microphone is the caller.
+
+First with firmware 0.20, which has text messages only:
+
+| Item | Result |
+|---|---|
+| The model of the camera board gets the task: a protocol for requests and answers through the peer link that other services can use later, a camera service, and a background task that runs without the model | 21 requests, 0.96 dollars. It wrote a specification (`doc/peer-services.md` on the board), a service with the requests "list" and "camera", and a boot script. An answer goes as base64 text in pieces of 360 bytes, with a CRC-32 of the full data and a request for lost pieces. The service calls fixed functions only: it does not give text from the other board to `load`. It tested with a link inside its board. |
+| The model of the board with the microphone gets only the specification, and the task to write the other side and to use it with the service that runs | 38 requests, 1.40 dollars. It got pictures of four sizes from the other board. From the request to the complete data: 160 x 120 (2.2 KB) 3.2 to 4.5 seconds, 320 x 240 (5.3 KB) 7.6 to 9.4 seconds, 640 x 480 (14.3 KB) 22.7 seconds. No piece was lost in 12 transfers. Lost and changed pieces were tested with a receive function that drops or changes them. It found two defects of the other side (a cancel that came late, and one unclear step in the specification), and the model of the camera board corrected them (14 requests, 0.30 dollars). |
+| A conversation by voice with no sound (the same test as "The times" above), after a reset of the conversation: the model knows the camera from its memory files only | "Look with the camera, what is there?": the model got a picture and described it, and the first sound came 16.2 seconds after the release of the button. "1 + 1": 3.8 seconds, and no picture. "Look again, which colour has the brightest place?": 15.9 seconds. 0.07 dollars. |
+| The owner asks for a picture through the button | Satisfactory. The picture came in 8.5 seconds, and the model saw that the picture was upside down (the owner had put the camera that way). |
+
+Then firmware 0.21 (blocks of data, `/peer on always`, and a correction):
+
+| Item | Result |
+|---|---|
+| Blocks of 5300 and 60000 bytes in each direction; the CRC-32 on the two boards | Satisfactory. The values were the same. 5300 bytes arrived 0.6 second after the call, 15000 bytes after 2.4 seconds, 60000 bytes after 4.5 to 6.5 seconds. |
+| Two blocks with no read between them | Satisfactory. The script got the second block, and the count of dropped blocks was 1. |
+| A block of 262145 bytes, an empty block, a number in place of the string | Satisfactory. Each one was refused. |
+| A block of 200000 bytes from a `/run` script (10 seconds) | The script stopped at its time limit in the middle of the block. The receiver dropped the part, and the subsequent block arrived. |
+| The limit: 2 blocks of 50000 bytes in each run, 6 runs | Satisfactory. The sender refused the eighth block and the subsequent ones ("too fast"). The receiver got each block that was sent (9 of 9). |
+| 16 text messages of 512 bytes from the listener with no pause between the tries | 16 of 16 arrived. With firmware 0.20, 15 of 16: the receiver had the same limit as the sender and dropped a message that came a moment early. |
+| Wi-Fi on the board that receives blocks (100000 bytes in 8 seconds) | 6 HTTPS requests of 17 KB took 1.3 seconds each, as with no blocks. 40 pings from a computer had no loss, and their mean time was the same. |
+| `/peer on always` on the two boards, then a reset of the two | Satisfactory. The link came up with no command. |
+| `/peer on` after that; then `/peer off` and a reset | Satisfactory. `/peer on` did not change the setting. After `/peer off` and the reset, the link was off. |
+| A reset of the caller only, with the first version of 0.21 and with 0.20 | Not satisfactory, and the cause of a correction. The link did not come up again, also not after `/peer off` and `/peer on`. The listener keeps the old connection for 4 seconds, so the new connection of the caller got no answer. The Bluetooth stack then made the connection again by itself and reported only that this failed, with no event for the end of the first connection. The firmware kept that connection as its own for ever and did not try again. Until this day the two boards always got a reset together. |
+| The same with the correction: 5 resets of the caller, 3 of the listener, 2 of the two | Satisfactory. The link was up again after 7 to 23 seconds (caller), 10 seconds (listener) and 7 to 8 seconds (the two). |
+| Firmware 0.21 on the caller and 0.20 on the listener | Satisfactory. Text messages went in the two directions. `peer.send_data` said that the link came up a moment ago, and 7 seconds later that the firmware of the other board is older than 0.21. |
+| The two models get the new functions and the measured times | The model of the camera board added blocks to its protocol, and an old client still gets text pieces (18 + 8 requests, 0.88 dollars). The model of the other board changed its side (24 requests, 0.90 dollars). From the request to the complete and correct picture: 160 x 120 and 320 x 240 in 2.2 to 2.5 seconds, 640 x 480 (15 KB) in 3.1 to 3.6 seconds. Approximately 2 seconds of each are the time to take the picture. |
+| The conversation by voice with no sound again | "Look with the camera": the first sound 10.8 seconds after the release of the button (the picture 2.3 seconds, the two requests to the model approximately 5 seconds). "1 + 1": 3.6 seconds. "Look again": 11.5 seconds, and the model removed the first picture from the conversation before it got the second one. 0.09 dollars, of which 0.02 dollars for speech. |
+| A reset of the camera board at the end | Satisfactory. It had no Wi-Fi and no key, the link came up after 10 seconds, and the other board got pictures of 320 x 240 and 640 x 480. |
+
+Not tested for firmware 0.21: `/peer on always` from a Bluetooth console (the bridge was not connected), a link that goes down in the middle of a block, a block of the maximum size (it does not fit in the 10 seconds of a `/run` script), the distance, and a power cycle by hand.
+
+After these tests, the owner talked with the board through the button with firmware 0.21 and the camera on the second board, and reported no problem. No details were recorded.
 
 The paths of firmware 0.16 that have to do with money and with a stop, with the real API (2026-12-26, the same board, 0.14 dollars, of which 0.04 dollars for speech). In these tests the function from `turn.on_reply` made one text to speech request and printed the result. It played no sound.
 
@@ -1084,6 +1154,7 @@ The DeepSeek cost is the estimate with the peak prices. The tasks are short and 
 - The task watchdog does not reset a board whose agent task waits for something that never comes.
 - The `tcp` functions for scripts have no TLS. `https.request` has TLS, with one connection and one request at a time, and without streaming: the script gets the response when it is complete.
 - There can be one Bluetooth connection for the console, and one for the peer link.
+- A block of data of the peer link moves 9 to 13 KB for each second. A script of a background task has 10 seconds, so it can send approximately 100 KB in one run.
 - The peer link connects two boards. A third board is not possible.
 - The speech services need a network, and each sentence has a delay: 1 to 2 seconds for speech to text, the time of the model, and 2 to 3 seconds for text to speech. The answer is spoken after the model wrote all of it.
 - The cost of a speech request is an estimate from list prices that are constants in the firmware. If the provider changes a price, the estimate is incorrect until the firmware changes.

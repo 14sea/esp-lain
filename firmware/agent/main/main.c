@@ -51,7 +51,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.20"
+#define VERSION "0.21"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -1378,7 +1378,7 @@ static void command(char *line, bool from_ble)
         vTaskDelay(pdMS_TO_TICKS(100));     /* let the line go out */
         restart_chip();
     } else if (strcmp(argv[0], "/peer") == 0 && argc <= 3) {
-        char out[200];
+        char out[320];
         peer_command(argc - 1, argv + 1, from_ble, out, sizeof out);
         say("%s", out);
     } else if (strcmp(argv[0], "/ble") == 0 && argc <= 2) {
