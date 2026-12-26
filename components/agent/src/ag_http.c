@@ -283,6 +283,40 @@ void ag_http_close(ag_Agent *A)
     }
 }
 
+/* Opens the connection to the API host. Returns 0, or -1 with the cause in err. */
+static int conn_open(ag_Agent *A, char *err, size_t errcap)
+{
+    ag_Transport *t = &A->cfg.transport;
+    ag_http_close(A);
+    if (strlen(A->cfg.api_host) >= sizeof A->conn_host || t->open(t->ud, A->cfg.api_host, 443) < 0) {
+        snprintf(err, errcap, "cannot connect to %s", A->cfg.api_host);
+        return -1;
+    }
+    A->conn_up = 1;
+    A->st.connections++;
+    strcpy(A->conn_host, A->cfg.api_host);
+    return 0;
+}
+
+int ag_connect(ag_Agent *A, char *err, size_t errcap)
+{
+    if (errcap)
+        err[0] = 0;
+    if (!A->cfg.keep_alive) {
+        snprintf(err, errcap, "the platform does not keep a connection open");
+        return -1;
+    }
+    if (A->posting)             /* the connection is in use, and the request keeps it open when it ends */
+        return 0;
+    if (A->conn_up && strcmp(A->conn_host, A->cfg.api_host) == 0 &&
+        A->cfg.now_ms(A->cfg.plat_ud) - A->conn_idle_ms < AG_CONNECT_FRESH_MS)
+        return 0;
+    if (conn_open(A, err, errcap) < 0)
+        return -1;
+    A->conn_idle_ms = A->cfg.now_ms(A->cfg.plat_ud);
+    return 1;
+}
+
 int ag_http_post(ag_Agent *A, ag_Http *h, const char *path, ag_EmitFn emit, void *emit_ud,
                  ag_BodyFn body, void *body_ud, char *err, size_t errcap)
 {
@@ -297,6 +331,7 @@ int ag_http_post(ag_Agent *A, ag_Http *h, const char *path, ag_EmitFn emit, void
     h->status = 0;
     h->retry_after = 0;
     err[0] = 0;
+    A->posting = 1;
     emit(A, emit_ud, count_sink, &body_len);
 
     /* These two structures together are over ten KB; do not put them on the stack */
@@ -327,16 +362,8 @@ again:
     /* The connection of the request before, if it is still there and goes to the same host */
     reused = A->conn_up && strcmp(A->conn_host, A->cfg.api_host) == 0 &&
              A->cfg.now_ms(A->cfg.plat_ud) - A->conn_idle_ms < AG_KEEP_IDLE_MS;
-    if (!reused) {
-        ag_http_close(A);
-        if (strlen(A->cfg.api_host) >= sizeof A->conn_host || t->open(t->ud, A->cfg.api_host, 443) < 0) {
-            snprintf(err, errcap, "cannot connect to %s", A->cfg.api_host);
-            goto out;
-        }
-        A->conn_up = 1;
-        A->st.connections++;
-        strcpy(A->conn_host, A->cfg.api_host);
-    }
+    if (!reused && conn_open(A, err, errcap) < 0)
+        goto out;
     n = snprintf(head, sizeof head,
                  "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\n"
                  "anthropic-version: %s\r\nanthropic-beta: %s\r\nConnection: %s\r\nContent-Length: %lu\r\nx-api-key: ",
@@ -416,6 +443,7 @@ again:
         ag_http_close(A);
     }
 out:
+    A->posting = 0;
     if (ss)
         ag_realloc(A, ss, sizeof *ss, 0);
     if (r)

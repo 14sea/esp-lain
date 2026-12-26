@@ -10,7 +10,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.19. Tested on two board types (0.16 to 0.19: on the board with the microphone only). |
+| Board firmware (`firmware/agent`) | Version 0.20. Tested on two board types (0.16 to 0.20: on the board with the microphone only). |
 | Board functions for scripts | HTTPS requests, GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory (internal RAM and PSRAM) and channels for DMA, facts about the chip, TCP, files. |
 | Pictures for the model (`see`) | Complete. Tested on the board with frames of the camera. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
@@ -186,7 +186,7 @@ The design uses these ideas from the FreeHand project of Microsoft Research (MIT
 - The model sets the time limit of each script (`timeout_ms`).
 - The harness adds a `[harness]` line to each user message. The line gives the request number, the context size, the token counts, the cost, the memory use and the number of background tasks.
 - The harness does not compact the conversation automatically. The model does this with script functions.
-- With `keep_alive` in `ag_Config`, the harness keeps the TLS connection open after a complete answer and sends the subsequent request on it. The firmware and the host program set this. The harness opens a new connection when the server closed the old one, when the old one was idle for more than 30 seconds, after an error, and when the API host changes. `/stats` shows the number of connections.
+- With `keep_alive` in `ag_Config`, the harness keeps the TLS connection open after a complete answer and sends the subsequent request on it. The firmware and the host program set this. The harness opens a new connection when the server closed the old one, when the old one was idle for more than 30 seconds, after an error, and when the API host changes. `/stats` shows the number of connections. `ag_connect` opens the connection before a request is ready, for a platform that knows that a request comes soon.
 
 ### System prompt
 
@@ -308,7 +308,7 @@ The name of the model selects the API host, the path and the prices for the cost
 | `chip` | `info` (facts about the chip for a script that uses `reg`) |
 | `tcp` | `connect`, `send`, `recv`, `close` (no TLS) |
 | `https` | `request`, `open` (one HTTPS request with one response; the firmware examines the certificate of the server) |
-| `turn` | `start`, `on_reply`, `last` (a script gives a sentence to the model and gets the answer) |
+| `turn` | `start`, `prepare`, `on_reply`, `last` (a script gives a sentence to the model and gets the answer) |
 | `peer` | `send`, `recv`, `info` (text messages to a second esp-lain board) |
 | `fs` | `read`, `write`, `append`, `list`, `remove`, `rename`, `size`, `info` |
 | | `dofile` |
@@ -362,6 +362,7 @@ Until firmware 0.15, only a line from the console started a turn of the model. S
 - The model sees the sentence with the mark `[from a script through turn.start]` at its start. The system prompt tells the model that such a sentence comes from speech recognition, which makes errors, and that its last message will be spoken.
 - `turn.on_reply(fn [, limit_ms])` registers a function. When a turn ends that got a sentence from a script, the firmware calls `fn(text, ok)`. `text` is the last message of the model in that turn: the text that the model wrote after its last script. A speech driver speaks this text. The function has a time limit (default 60 seconds, a maximum of 300 seconds), and `/stop` stops it.
 - `turn.last()` gives the same two values for the last turn.
+- `turn.prepare()` opens the connection to the API of the model immediately (since firmware 0.20). A speech driver calls it when the person pushes the button: the turn that starts some seconds later does not wait for the start of TLS, which takes approximately 1.3 seconds. The call itself takes that time. It costs nothing, because no request goes out. It needs the permission of `/turns on`. The server of the API closes a connection that got no request after approximately 15 seconds; a turn that starts later opens a new connection, as without this call.
 - On the console, such a turn starts with the line `script turn: <text>` and ends with `script turn: done` or `script turn: failed`. If you type a line during the turn, the turn becomes a turn of the person: it ends with `done` or `failed`, and the usual cap applies.
 
 The rule for the money:
@@ -802,7 +803,7 @@ Chinese text on the display (firmware 0.19, 2026-12-26, the same board; the disp
 |---|---|
 | The model gets the task in one message: the format of the font file, the three measured times, and what the person wants to see (the condition, the sentence that the speech to text service heard, the answer page after page in step with the speech, an error as text; the voice must operate when the font is absent or the display code fails) | Satisfactory as far as examined without a person. 21 requests, 0.94 dollars. The model wrote `lib/cjk.lua` (a background task copies the font into PSRAM in steps, UTF-8 text at a pixel position, line breaks that do not put a punctuation mark at the start of a line, pages of two lines) and changed its push to talk script: one status line of 8 rows and two lines of 12 rows. Each piece of speech gives its pages a part of its playing time. It examined its work with the frame buffer printed as dots, and it reported what it did not test. |
 | After a hardware reset, without the model | Satisfactory. The boot script loaded the drivers, the font was in PSRAM, the amplifier pins were low and the I2S units were off. The frame buffer showed the status line and "按住 BOOT 鍵說話" with correct characters. |
-| A person looks at the display during a conversation | Not done at the time of this text. |
+| A person looks at the display during a conversation | Done by the owner with firmware 0.20 and the two changes below: the owner reported no problem. No details were recorded. |
 
 The times of a conversation by voice (the same board and date; three questions, 0.055 dollars, of which 0.020 dollars for speech). There was no sound: the test replaced the two speaker functions by functions that wait for the time of the sound. The "recording" was the sound of the question from the text to speech service (24,000 Hz; a real recording has 31 KB for each second, this one 48 KB). Time 0 is the release of the button:
 
@@ -818,6 +819,28 @@ The times of a conversation by voice (the same board and date; three questions, 
 - A new TLS connection to the API of the model took 1.3 seconds (`https.open`), and each of the three turns needed one, because the harness keeps a connection for 30 seconds only.
 - The script of the model cuts the answer into pieces of a maximum of 180 bytes. The first sound comes after the service has sent the full first piece, so a long first piece gives a long wait.
 - The display code did not make a pause: the step from one piece to the next took 0.1 second.
+
+Two changes for a shorter wait, and the same test again (firmware 0.20, 2026-12-26, the same board; no sound):
+
+| Item | Result |
+|---|---|
+| `turn.prepare()` from a `/run` script, two times | Satisfactory. The first call took 1.3 seconds and `/stats` showed one connection with no request. The second call took 1 ms. |
+| `turn.prepare()`, then a short turn of the person after 5, 12, 16, 20 and 26 seconds (0.012 dollars) | After 5 and 12 seconds the request used the open connection, and the turn took 0.8 seconds. After 16 seconds and more, the server had closed the connection: the request opened a new one with no message, and the turn took 2.0 seconds, as a turn without `turn.prepare()`. |
+| The model gets the task in one message, with the measured times: a short first piece of speech, and `turn.prepare()` when the button goes down | 17 requests, 0.67 dollars, no sound. The first piece now has a maximum of 48 bytes. Each subsequent piece can have two times the bytes of the piece before, minus 13, with a minimum of 48 and a maximum of 180. The task that opens the connection to the speech service when the button goes down calls `turn.prepare()` after it. The model examined the pieces for six texts and the three failure cases of `turn.prepare()` with replaced functions. |
+| After a hardware reset, without the model | Satisfactory. The drivers and the font were loaded, the amplifier pins were low, and the I2S units were off. |
+
+The times with these two changes (three questions, 0.057 dollars, of which 0.021 dollars for speech). The test called `turn.prepare()` and released the button 3, 5 and 8 seconds later:
+
+| Step | Self-introduction | "1 + 1" | Bluetooth in 3 to 4 sentences |
+|---|---|---|---|
+| Speech to text | 1.2 s | 1.2 s | 1.5 s |
+| The model, from `turn.start` to the reply function (one request on the open connection) | 2.5 s | 0.8 s | 1.9 s |
+| Text to speech for the first piece (15, 21 and 48 bytes) | 1.7 s | 1.6 s | 2.0 s |
+| From the release of the button to the first sound | 5.5 s | 3.6 s | 5.7 s |
+| Before the changes | 8.4 s | 5.2 s | 12.2 s |
+| The longest pause between two pieces | 0.9 s (after a first piece of 5 characters) | (one piece) | 0.1 s |
+
+After this test, the owner talked with the board through the button and reported no problem. The times of that conversation were not measured. The numbers above are from one run for each question, and the answers of the model were not the same as before the changes.
 
 The paths of firmware 0.16 that have to do with money and with a stop, with the real API (2026-12-26, the same board, 0.14 dollars, of which 0.04 dollars for speech). In these tests the function from `turn.on_reply` made one text to speech request and printed the result. It played no sound.
 

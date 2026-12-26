@@ -51,7 +51,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.19"
+#define VERSION "0.20"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -736,6 +736,26 @@ static int f_turn_start(sal_State *S, int nargs)
     return 1;
 }
 
+/* turn.prepare() -> true; or nil, message. Opens the connection to the API of the model, so that the turn that
+ * turn.start starts some seconds later does not wait for the start of TLS (1.3 seconds in a test). It costs nothing:
+ * no request goes out. The server of the API closed such a connection after 12 to 16 seconds in a test; the turn
+ * then opens a new one, and the time is the same as without this call. */
+static int f_turn_prepare(sal_State *S, int nargs)
+{
+    char err[96];
+    (void)nargs;
+    if (!s_turns_on)
+        return board_fail(S, "the owner did not permit scripts to start turns: the command /turns on does it");
+    if (!s_key[0])
+        return board_fail(S, "the board has no API key yet");
+    if (!net_up())      /* do not wait for Wi-Fi here: the script has other work, for example a recording */
+        return board_fail(S, "Wi-Fi is not connected");
+    if (!s_agent || ag_connect(s_agent, err, sizeof err) < 0)
+        return board_fail(S, "%s", s_agent ? err : "the agent is not started");
+    sal_pushboolean(S, 1);
+    return 1;
+}
+
 /* turn.on_reply(fn [, limit_ms]) */
 static int f_turn_on_reply(sal_State *S, int nargs)
 {
@@ -762,7 +782,8 @@ static int f_turn_last(sal_State *S, int nargs)
     return 2;
 }
 
-static const sal_Reg turn_funcs[] = {{"start", f_turn_start}, {"on_reply", f_turn_on_reply}, {"last", f_turn_last}, {NULL, NULL}};
+static const sal_Reg turn_funcs[] = {{"start", f_turn_start}, {"prepare", f_turn_prepare}, {"on_reply", f_turn_on_reply},
+                                     {"last", f_turn_last},   {NULL, NULL}};
 
 void turn_setup_script(ag_Agent *A, sal_State *S)
 {
@@ -776,6 +797,14 @@ void turn_setup_script(ag_Agent *A, sal_State *S)
               "command reach the amount, turn.start (and each request with the speech key that a script makes by itself) is refused until the "
               "owner sends the command again. After a reset it is off. At most 10 calls one after the other, then one more each 10 seconds. "
               "text has 1 to 2000 bytes; line ends in it become spaces.");
+    ag_adddoc(A, "turn.prepare", "()",
+              "Opens the connection to the API of the model now, so that the turn from a turn.start that comes soon does not wait for "
+              "it (approximately 1.3 seconds). Call it when you know that a sentence comes, for example when the person pushes the "
+              "button to speak. The call itself takes that time, and no background task runs during it. It costs no money. The server "
+              "closes a connection that got no request after approximately 15 seconds (measured with api.anthropic.com): a turn that "
+              "starts later opens a new connection, as without this call. If a connection is open and was used in the last 10 seconds, "
+              "or a turn runs, it does nothing. Returns true, or nil and a message (script turns are off, no key, no Wi-Fi, no "
+              "connection). A failure is not important: the turn then opens the connection itself.");
     ag_adddoc(A, "turn.on_reply", "(fn [, limit_ms])",
               "Registers the function that gets the answer of the model. When a turn ends that got a sentence from turn.start, the firmware "
               "calls fn(text, ok): text is the last message of the model in that turn (what it wrote after its last script; it can be empty), "

@@ -1567,9 +1567,17 @@ static int ka_take(void *buf, size_t cap)
         ka.served = 1;
     return (int)n;
 }
+static ag_Agent *ka_probe;      /* ka_read calls ag_connect on it one time: a call while a request is in progress */
+static int ka_probe_rc;
 static int ka_read(void *ud, void *buf, size_t cap)
 {
     (void)ud;
+    if (ka_probe) {
+        char err[64];
+        ag_Agent *A = ka_probe;
+        ka_probe = NULL;
+        ka_probe_rc = ag_connect(A, err, sizeof err);
+    }
     if (ka.fail_read) {
         ka.fail_read = 0;
         return -1;
@@ -1681,6 +1689,62 @@ static void test_keep_alive(void)
     ka_poll_now = 0;
     CHECK(ka.opens == 3 && ka.closes == 3 && !ka.up);
     ag_close(A);
+
+    /* ag_connect opens the connection before the request: the request uses it and opens none. */
+    {
+        char err[96] = "x";
+        ka_reset(4096);
+        ka.responses[0] = t1, ka.responses[1] = t2, ka.responses[2] = t1, ka.responses[3] = t2;
+        ka.nresp = 4;
+        A = ag_open(&c);
+        CHECK(ag_connect(A, err, sizeof err) == 1 && ka.opens == 1 && ka.up && err[0] == 0);
+        CHECK(ag_connect(A, err, sizeof err) == 0 && ka.opens == 1);      /* it is new: nothing to do */
+        net.clock += 15000;
+        CHECK(ag_turn(A, "a", 1) == 0 && strstr(events, "<TEXT:one>") != NULL && ka.opens == 1 && ka.requests == 1);
+        ag_stats(A, &st);
+        CHECK(st.connections == 1 && st.requests == 1);
+        /* a connection that was used a short time ago stays; after 10 seconds without use, ag_connect replaces it */
+        net.clock += 5000;
+        CHECK(ag_connect(A, err, sizeof err) == 0 && ka.opens == 1);
+        net.clock += 7000;
+        CHECK(ag_connect(A, err, sizeof err) == 1 && ka.opens == 2 && ka.closes == 1 && ka.up);
+        /* the request comes 25 seconds later: the connection is too old then, as without ag_connect */
+        net.clock += 31000;
+        CHECK(ag_turn(A, "b", 1) == 0 && strstr(events, "<TEXT:two>") != NULL && ka.opens == 3 && ka.closes == 2);
+        /* the server closed the prepared connection in the meantime: the request goes on a new one, with no message */
+        net.clock += 12000;
+        CHECK(ag_connect(A, err, sizeof err) == 1 && ka.opens == 4);
+        ka.served = 1;          /* for the test server: as a connection that carried a request */
+        ka.stale = 1;
+        net.slept_ms = 0;
+        CHECK(ag_turn(A, "c", 1) == 0 && ka.opens == 5 && net.slept_ms == 0 && strstr(events, "retrying") == NULL);
+        /* a call while a request is in progress does nothing and does not touch the connection */
+        ka_probe = A;
+        ka_probe_rc = -9;
+        CHECK(ag_turn(A, "d", 1) == 0 && ka_probe_rc == 0 && ka.opens == 5 && ka.up && ka.requests == 5);
+        /* the transport cannot connect */
+        net.clock += 12000;
+        c.transport.open = t_open;
+        net.opens = 0;
+        {
+            const char *host = net.host;
+            ag_Agent *B;
+            net.host = "nobody.example";
+            B = ag_open(&c);
+            CHECK(ag_connect(B, err, sizeof err) == -1 && strstr(err, "cannot connect to api.anthropic.com") != NULL && net.opens == 0);
+            ag_close(B);
+            net.host = host;
+        }
+        c.transport.open = ka_open;
+        ag_close(A);
+        /* without keep_alive there is nothing to prepare */
+        c.keep_alive = 0;
+        ka_reset(4096);
+        A = ag_open(&c);
+        CHECK(ag_connect(A, err, sizeof err) == -1 && ka.opens == 0 && err[0] != 0);
+        ag_close(A);
+        c.keep_alive = 1;
+    }
 
     /* Not kept: the server says "Connection: close"; an error status; a response that is cut off */
     ka_reset(4096);

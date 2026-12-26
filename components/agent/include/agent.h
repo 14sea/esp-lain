@@ -129,6 +129,14 @@ ag_Agent *ag_open(const ag_Config *cfg);        /* Returns NULL on failure */
  * or the credentials change. It is not necessary: a connection that is of no use any more is found at the next
  * request, and a new one is opened. Call it in the task that calls ag_turn. */
 void ag_disconnect(ag_Agent *A);
+/* With keep_alive: opens the connection to the API now, so that the next request does not wait for the start of TLS.
+ * For a platform that knows that a request comes soon (a person started to speak). A connection that is open and was
+ * used in the last 10 seconds stays; an older one is replaced. The next request uses the connection if the server
+ * did not close it in the meantime (one API did this after approximately 15 seconds without a request); if it did,
+ * the request opens a new one, as always.
+ * Returns 1 = opened, 0 = nothing to do (also while a request is in progress), -1 = failure (err has the cause).
+ * Call it in the task that calls ag_turn. */
+int ag_connect(ag_Agent *A, char *err, size_t errcap);
 void ag_close(ag_Agent *A);
 
 /* The user says one sentence; run until the model stops calling tools. 0 = normal end; <0 = error (reported through AG_EV_ERROR) */

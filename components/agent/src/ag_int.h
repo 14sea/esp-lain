@@ -19,6 +19,9 @@
 /* keep_alive: a connection that nobody used for this time is not used again. A router or the server can drop an idle
  * connection without a message, and a request on it would then wait for the read timeout of the platform. */
 #define AG_KEEP_IDLE_MS 30000
+/* ag_connect: a connection that was idle for less than this time stays. An older one is replaced, so that a request
+ * that comes in the next AG_KEEP_IDLE_MS - AG_CONNECT_FRESH_MS milliseconds can use the connection. */
+#define AG_CONNECT_FRESH_MS 10000
 #define AG_SESSION_CAP 8192                 /* Most bytes that cfg.session_text can add to the system prompt */
 
 /* ---- Growable byte buffer. On out of memory, oom is set and later appends do nothing; check it once when done ---- */
@@ -217,7 +220,8 @@ struct ag_Agent {
     ag_Stats st;
     int conn_up;                /* keep_alive: the transport is open and no response is in progress on it */
     char conn_host[80];         /* the host of that connection */
-    int64_t conn_idle_ms;       /* the time (cfg.now_ms) when its last response ended */
+    int64_t conn_idle_ms;       /* the time (cfg.now_ms) when its last response ended, or when ag_connect opened it */
+    int posting;                /* a request is in progress (the platform can run code of scripts while it waits) */
     int turn;                   /* Request number */
     char meter[400];            /* Meter line of the previous request; the next user message carries it */
 };
