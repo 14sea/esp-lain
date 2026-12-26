@@ -10,8 +10,8 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.15. Tested on two board types. |
-| Board functions for scripts | GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory (internal RAM and PSRAM) and channels for DMA, facts about the chip, TCP, files. |
+| Board firmware (`firmware/agent`) | Version 0.16. Tested on two board types. |
+| Board functions for scripts | HTTPS requests, GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory (internal RAM and PSRAM) and channels for DMA, facts about the chip, TCP, files. |
 | Pictures for the model (`see`) | Complete. Tested on the board with frames of the camera. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
 | Memory of the model in flash, reset record | Complete. Tested on the board. |
@@ -19,6 +19,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 | Conversation through Bluetooth LE | Complete. Tested with a second ESP32-S3 board as the bridge. Not tested with a telephone. |
 | Bridge firmware (`firmware/blebridge`) | Version 0.3. |
 | Messages between two boards through Bluetooth LE (the peer link) | Complete. Tested with two boards. |
+| Speech services for scripts, and turns that a script starts | The firmware part is complete (firmware 0.16). Tested on the board without the model. The drivers of the model for the microphone and the speaker do not use it yet. |
 
 ## How the system operates
 
@@ -43,6 +44,9 @@ The conversation is in RAM only. A reset erases it.
 - No script function gives the API key. But `reg` and `dma` give direct access to the hardware, and a script that uses them with bad intent can read the RAM. The sandbox is a protection against accidents. It is not a protection against a hostile script.
 - The key of one provider does not go to a different provider. The firmware erases the key when the new model has a different provider. The firmware and `tools/chat.py` do not accept a Claude key for a DeepSeek model, or the opposite.
 - The harness stops when the estimated cost gets to the spending cap. The default cap is 2 dollars.
+- The key for the speech services (`/speechkey`) is a second key. It is in RAM only. A script cannot read it: the script asks for it with `key = "speech"`, and the firmware puts it into the request. The firmware does this only for a POST request to `api.deepseek.com` with the path `/v1/tools/asr` or `/v1/tools/tts`. The firmware does not accept a Claude key as the speech key.
+- After a reset, only a person at the console can make the board spend money. A script can start a turn of the model, or use the speech services in a background task, only after the command `/turns on`. This command gives an amount of money (the default is 0.50 dollars). When the scripts have spent this amount, the firmware refuses them until you send the command again. Refer to "Turns that a script starts".
+- With `https.request`, a script can send data to each server on the Internet. The `tcp` functions permitted this before, without TLS.
 - A device that is paired through Bluetooth can do all that the USB port can do. Pair only your own devices. The board of the peer link is different: it can send and receive text messages only (refer to "Messages between two boards").
 - For WPA2-Enterprise, the firmware does not examine the certificate of the authentication server.
 - A picture that a script gives to the model with `see` goes to the API provider, as all the conversation does. The camera of the board has no light that shows when a script reads a frame. Tell the persons who can be in front of the camera.
@@ -125,6 +129,8 @@ python tools/chat.py --wipe                  # deletes the memory files of the m
 | `--wifi-file <file>`, `--key-file <file>` | The credential files. The defaults are `secret/wifi.txt` and `secret/claude_api.txt`. For a `deepseek-...` model, the default key file is `secret/deepseek_api.txt`. |
 | `--wifi auto\|home\|eap` | Selects the network when the Wi-Fi file contains two networks. The default (`auto`) uses the network that is in range. |
 | `--model`, `--effort`, `--cap` | Change the model, the effort and the spending cap in dollars. The name of the model selects the provider, for example `--model deepseek-flash`. |
+| `--speech`, `--speech-key-file <file>` | Send the key for the speech services too. The default file is `secret/deepseek_api.txt`. With `--run`, this option also sends the Wi-Fi credentials. |
+| `--turns <dollars>`, `--turns off` | Send `/turns on <dollars>` or `/turns off`. Refer to "Turns that a script starts". |
 | `--run <script>` | Runs a script directly. It is free, because it does not use the API. Add `--net` if the script uses the network. |
 | `--reset`, `--wipe`, `--reboot`, `--halt` | Send the commands with the same names. Refer to "Commands of the firmware". |
 | `--timeout <seconds>` | The time without output after which the program stops a turn. The default is 180. |
@@ -141,7 +147,10 @@ You can send a message while the model works. The firmware keeps the message, an
 | `/wifi <ssid> <password>` | Sets a network with a password. The values are hexadecimal. |
 | `/eap <ssid> <identity> <password>` | Sets a WPA2-Enterprise network. The values are hexadecimal. |
 | `/key <key>` | Sets the API key. |
+| `/speechkey <key>` | Sets the key for the speech services that scripts use. Refer to "HTTPS requests and the speech services". |
 | `/set model\|effort\|cap <value>` | Changes a setting. This clears the conversation and starts the script state again. A model of a different provider also erases the API key. The cap is a number of dollars from 0.01 to 10000. |
+| `/turns on [dollars]` | Permits scripts to start turns of the model, and to use the speech services by themselves, until they have spent this amount. The default is 0.50. A second command starts the count again. |
+| `/turns off`, `/turns` | Take the permission back (this works during a turn too), and show the condition and the amount that is used. After a reset and after `/forget`, the permission is off. |
 | `/status`, `/stats`, `/scan` | Show the status, the usage, and the networks in range. |
 | `/run <script>` | Runs a script directly. The script and its output do not go to the model. No network and no key are necessary. The output can have a maximum of 4096 bytes. |
 | `/reset` | Clears the conversation. The memory files stay. |
@@ -287,9 +296,11 @@ The name of the model selects the API host, the path and the prices for the cost
 | `pwm` | `start`, `stop` (10 Hz to 40 MHz; also the clock for an external device) |
 | `ws2812` | `write` |
 | `reg` | `read`, `write` (the peripheral registers of the chip) |
-| `dma` | `alloc`, `free`, `read`, `write`, `read32`, `write32` (memory that DMA can use, in internal RAM or in PSRAM), `claim`, `release` (a GDMA channel), `info` |
+| `dma` | `alloc`, `free`, `read`, `write`, `read32`, `write32`, `scale16` (memory that DMA can use, in internal RAM or in PSRAM), `claim`, `release` (a GDMA channel), `info` |
 | `chip` | `info` (facts about the chip for a script that uses `reg`) |
 | `tcp` | `connect`, `send`, `recv`, `close` (no TLS) |
+| `https` | `request`, `open` (one HTTPS request with one response; the firmware examines the certificate of the server) |
+| `turn` | `start`, `on_reply`, `last` (a script gives a sentence to the model and gets the answer) |
 | `peer` | `send`, `recv`, `info` (text messages to a second esp-lain board) |
 | `fs` | `read`, `write`, `append`, `list`, `remove`, `rename`, `size`, `info` |
 | | `dofile` |
@@ -310,6 +321,47 @@ The name of the model selects the API host, the path and the prices for the cost
 WARNING: Be careful with `reg`. An incorrect address or value can cause a reset. A DMA transfer with an incorrect descriptor can write to all RAM.
 
 WARNING: Use an API key that you can revoke. With `reg`, a script can use a peripheral with DMA to copy RAM. Thus `reg` decreases the protection of the key against a script.
+
+### HTTPS requests and the speech services
+
+`https.request(method, host, path [, options])` sends one request and waits for the response. It gives the status code, the body, the content type of the response, and `true` if the body was cut. If no complete response comes, it gives `nil` and a message.
+
+- The options are `headers`, `body`, `into`, `max`, `timeout_ms`, `port` and `key`. `help("https.request")` on the board gives the full description.
+- `body` can be a string, or a list of parts. A part is a string or a range `{address, bytes}` of a block from `dma.alloc`. With `into = {address, bytes}`, the body of the response goes into a block. Thus sound does not go through the memory of the interpreter. A block can have 1 MB: 21 seconds of sound at 24000 Hz.
+- There is one connection. It stays open for approximately 50 seconds, so a second request to the same host does not wait for the start of TLS (1 to 2 seconds). `https.open(host)` opens the connection before the request is ready.
+- A redirect is not followed. The firmware cannot decompress a body. TLS 1.2 only.
+- Background tasks do not run during a request. A background task that sends a request needs a time limit that is longer than the default of 1 second.
+- `dma.scale16(address, bytes, mul [, shift])` multiplies each signed 16-bit sample in a block by `mul` and divides it by 2 to the power of `shift`. It is for the volume of sound. A loop in a script uses approximately 12 microseconds for each sample.
+
+The model has no sound input and no sound output. For speech, a script uses two services of DeepSeek with `key = "speech"`:
+
+| Path | Function | Price in the firmware (list price, 2026-12) |
+|---|---|---|
+| `/v1/tools/asr` | Speech to text. The body is `multipart/form-data` with a WAV file (16-bit PCM, a maximum of 120 seconds). The response is JSON with the text. | 0.116 dollars for one hour of sound |
+| `/v1/tools/tts` | Text to speech. The body is JSON with the text and the voice. With the format `pcm`, the response is sound: 24000 Hz, 16 bits, mono. | 0.45 dollars for 10000 characters (a character that is not ASCII counts as 2) |
+
+- The firmware adds its estimate of each cost to the spending total, and `/stats` shows it as `speech`. The cap applies to the sum of all costs.
+- The firmware adds the cost when the request is sent, because a script that stops in the middle of a response has possibly made a cost. If the service refuses the request, the firmware removes the cost again. For speech to text, the estimate before the response is the price of 120 seconds.
+- A discount of the provider makes the real cost lower than the estimate.
+
+### Turns that a script starts
+
+Until firmware 0.15, only a line from the console started a turn of the model. Since firmware 0.16, a script can do this. The purpose is conversation by voice: a driver records speech, a service makes text from it, and the driver gives the text to the model.
+
+- `turn.start(text)` gives the text to the model as a sentence of the person. If no turn runs, a turn starts when the current script ends. If a turn runs, the model gets the text at its next step.
+- The model sees the sentence with the mark `[from a script through turn.start]` at its start. The system prompt tells the model that such a sentence comes from speech recognition, which makes errors, and that its last message will be spoken.
+- `turn.on_reply(fn [, limit_ms])` registers a function. When a turn ends that got a sentence from a script, the firmware calls `fn(text, ok)`. `text` is the last message of the model in that turn: the text that the model wrote after its last script. A speech driver speaks this text. The function has a time limit (default 60 seconds, a maximum of 300 seconds), and `/stop` stops it.
+- `turn.last()` gives the same two values for the last turn.
+- On the console, such a turn starts with the line `script turn: <text>` and ends with `script turn: done` or `script turn: failed`. If you type a line during the turn, the turn becomes a turn of the person: it ends with `done` or `failed`, and the usual cap applies.
+
+The rule for the money:
+
+- The permission is off after each reset. `/turns on [dollars]` switches it on and gives an amount (the default is 0.50 dollars). `/turns off` and `/forget` switch it off.
+- The firmware counts all that the board spends after the command. A turn that a script started stops when the count gets to the amount: the harness gets the amount as the cap of that turn. `turn.start` and a request to a speech service are refused when the amount has no room.
+- The cap of `/set cap` stays the limit for all costs together.
+- A script that runs for the person at the console (in a turn that the person typed, or with `/run`) can use the speech services without the permission. A background task cannot, also if it runs during such a turn.
+- `turn.start` has a second limit: 10 calls, then one more each 10 seconds. This limit is for a script with an error that starts turns that fail immediately.
+- A message from the other board of the peer link does not start a turn. The system prompt tells the model that a script must not give such a message to `turn.start`. The firmware cannot prevent this.
 
 ### Files and boot scripts
 
@@ -403,6 +455,7 @@ The Bluetooth stack uses internal RAM, which is small on this board. The configu
 | Firmware 0.13, idle | 58.7 KB |
 | Firmware 0.14, idle | 58.7 KB |
 | Firmware 0.15, idle | 58.7 KB |
+| Firmware 0.16, idle | 58.2 KB |
 
 ### The bridge
 
@@ -580,6 +633,7 @@ make test       # runs all the tests
 2. It runs the limit tests and the error tests, and compares the exit code and the error message.
 3. It runs the C interface test. This test makes each memory allocation fail in turn. It makes sure that there is no crash and no memory leak.
 4. It runs the harness test (`tests/agent_test.c`). This test uses a simulated network connection. It does not connect to the API. It also makes each memory allocation of `ag_open` and of a full turn fail in turn.
+5. It runs the test of the HTTP response parser of the firmware (`tests/httpc_test.c`, for `firmware/agent/main/httpc.c`). Each response is given to the parser in pieces of 8 different sizes.
 
 The harness can also run on the host computer with the real API:
 
@@ -616,6 +670,25 @@ Results on the board (240 MHz, interpreter memory in PSRAM, `-Os`):
 ## Test results on the board
 
 We did the tests on 2026-12-07 with the real API, and the tests of firmware 0.9 on 2026-12-08. A short turn with one script cost approximately 0.02 dollars.
+
+Speech services and turns that a script starts (firmware 0.16, 2026-12-26, the board with the microphone and the speaker, without the model; the tests made no sound):
+
+| Item | Result |
+|---|---|
+| `https.request("GET", "example.com", "/")` | Satisfactory. Status 200. 2.0 seconds with a new connection, 0.03 seconds with the connection that was open. |
+| A body that is larger than `max`; a `HEAD` request; no Wi-Fi; an option with an incorrect name | Satisfactory. The fourth result was `true` and the string had `max` bytes; an empty body; `nil` and a message; an error. |
+| Text to speech into a 1 MB block in PSRAM (15 Chinese characters, format `pcm`) | Satisfactory. Status 200, 163200 bytes (3.4 seconds of sound) in 3.1 seconds, with the start of the connection. |
+| Speech to text of that block: a script made the WAV header and sent it with the block as one `multipart/form-data` body | Satisfactory. Status 200 in 1.9 seconds. The text was correct, but one character of the name was a different character with the same sound, and the service wrote simplified characters. |
+| The cost of these two requests in `/stats` | 0.0014 dollars (0.00135 for 30 counted characters and 0.00011 for 3.4 seconds), as the prices give. |
+| A request that the service refuses (empty text) | Satisfactory. Status 400 with the reason, and the total did not change. |
+| `dma.scale16` on a block in PSRAM: divide by 2, multiply by 3, multiply by -32768 | Satisfactory. The values and the number of clipped samples (0, 2, 5) were correct. |
+| A background task sends a text to speech request: permission off; `/turns on 0.01`; a text whose estimate is larger than the amount | Satisfactory. Refused with the reason; status 200 and the cost in the total; refused before the request was sent. |
+| `turn.start` with the permission off, and without an API key | Satisfactory. `nil` and the reason. |
+| `turn.start` from a `/run` script, with an API key that is not valid (the request costs nothing) | Satisfactory. The turn started after the script ended, the API gave status 401, the function from `turn.on_reply` got an empty text and `false`, and the last line was `script turn: failed`. |
+| A background task calls `turn.start` again and again (with the same key) | Satisfactory. Call 12 was refused: too many turns in a short time. |
+| Free internal RAM: idle; with Wi-Fi up and the connection of a script open | 58.2 KB; 53.3 KB. |
+
+Not tested on the board with firmware 0.16: a turn of the model that a script started (this costs model money), a console line during such a turn, `/turns off` during a turn, the end of the amount in the middle of a turn, a request that the time limit stops in the middle of the response, and `/stop` during a request. The host test has the cap for one turn and the cost that the platform adds.
 
 Hardware functions and files (firmware 0.2):
 
@@ -842,10 +915,13 @@ The DeepSeek cost is the estimate with the peak prices. The tasks are short and 
 - A script gets one camera frame at a time: it has no interrupts, so it cannot read a stream of frames.
 - A message that you send during a turn does not stop a script that runs. The model gets it when the script ends.
 - The task watchdog does not reset a board whose agent task waits for something that never comes.
-- The `tcp` functions for scripts have no TLS.
+- The `tcp` functions for scripts have no TLS. `https.request` has TLS, with one connection and one request at a time, and without streaming: the script gets the response when it is complete.
 - There can be one Bluetooth connection for the console, and one for the peer link.
 - The peer link connects two boards. A third board is not possible.
-- A message from the other board does not start a turn of the model. A person (or a program on a computer) must start each turn.
+- The speech services need a network, and each sentence has a delay: 1 to 2 seconds for speech to text, the time of the model, and 2 to 3 seconds for text to speech. The answer is spoken after the model wrote all of it.
+- The cost of a speech request is an estimate from list prices that are constants in the firmware. If the provider changes a price, the estimate is incorrect until the firmware changes.
+- A block from `dma.alloc` can have 1 MB. Thus one text to speech response can have 21 seconds of sound, and one recording at 16000 Hz can have 32 seconds.
+- A message from the other board does not start a turn of the model. A person (or a program on a computer) must start each turn, or a script after `/turns on`.
 - Input through Bluetooth is slow: a line of 3600 bytes takes approximately 3 seconds.
 - If the radio link is very slow, the firmware drops output after 2 seconds and reports the number of lost bytes.
 - If no program reads the USB port, the firmware drops the USB output and does not wait. When a program reads the port again, the first lines can be lost. `tools/chat.py` sends its first command again for this reason.

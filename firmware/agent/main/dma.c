@@ -72,6 +72,29 @@ static uint8_t *span(sal_State *S, int64_t addr, int64_t n, int *blk)
     return NULL;
 }
 
+/* For the other files of the firmware (https.c): the memory of [addr, addr + n) if it is inside one block, or NULL.
+ * No script error. For a block in PSRAM, the cache lines of the range are dropped first, as in span(). */
+uint8_t *dma_block_span(int64_t addr, int64_t n, int *blk)
+{
+    int i;
+    for (i = 0; i < MAX_BLOCKS; i++) {
+        int64_t base = (int64_t)(uintptr_t)s_blk[i].p;
+        if (s_blk[i].p && n >= 0 && addr >= base && addr - base <= (int64_t)s_blk[i].n && n <= (int64_t)s_blk[i].n - (addr - base)) {
+            ext_sync(i, s_blk[i].p + (addr - base), (size_t)n, false);
+            if (blk)
+                *blk = i;
+            return s_blk[i].p + (addr - base);
+        }
+    }
+    return NULL;
+}
+
+/* After the firmware wrote n bytes at p in block blk: for a block in PSRAM, the bytes go to the memory at once. */
+void dma_block_written(int blk, const uint8_t *p, size_t n)
+{
+    ext_sync(blk, p, n, true);
+}
+
 static int f_alloc(sal_State *S, int nargs)
 {
     int64_t n = sal_checkinteger(S, 1);
@@ -192,6 +215,44 @@ static int f_write32(sal_State *S, int nargs)
     return 0;
 }
 
+/* dma.scale16(address, bytes, mul, shift): each signed 16-bit sample becomes sample * mul >> shift, with a limit at
+ * the two ends of the range. A script can do this itself, but it needs about 12 microseconds for each sample: 2
+ * seconds for 6 seconds of speech at 24 kHz. Here it is about 1000 times faster. */
+static int f_scale16(sal_State *S, int nargs)
+{
+    int64_t addr = sal_checkinteger(S, 1), n = sal_checkinteger(S, 2), mul = sal_checkinteger(S, 3), shift = sal_optinteger(S, nargs, 4, 0);
+    int64_t i, off, clipped = 0;
+    uint8_t *p;
+    int blk = 0;
+    if (addr & 1 || n & 1)
+        sal_error(S, "the address and the number of bytes are multiples of 2");
+    if (mul < -32768 || mul > 32767 || shift < 0 || shift > 15)
+        sal_error(S, "mul is -32768 to 32767 and shift is 0 to 15");
+    p = span(S, addr, n, &blk);
+    /* In pieces of 64 KB: after each piece the bytes go to the memory (PSRAM), and then the time limit is examined.
+     * ag_script_left does not return when the script must stop, and the cache must not keep bytes at that moment. */
+    for (off = 0; off < n; off += 65536) {
+        int64_t end = n - off < 65536 ? n : off + 65536;
+        for (i = off; i < end; i += 2) {
+            int32_t v = (int16_t)(p[i] | p[i + 1] << 8);
+            v = (int32_t)(v * (int32_t)mul) >> shift;       /* an arithmetic shift: it rounds down, also below zero */
+            if (v > 32767) {
+                v = 32767;
+                clipped++;
+            } else if (v < -32768) {
+                v = -32768;
+                clipped++;
+            }
+            p[i] = (uint8_t)v;
+            p[i + 1] = (uint8_t)((uint32_t)v >> 8);
+        }
+        ext_sync(blk, p + off, (size_t)(end - off), true);
+        ag_script_left(S);
+    }
+    sal_pushinteger(S, clipped);
+    return 1;
+}
+
 static bool dir_tx(sal_State *S, int arg)
 {
     const char *d = sal_checklstring(S, arg, NULL);
@@ -281,7 +342,8 @@ int dma_stop_all(void)
 }
 
 static const sal_Reg dma_funcs[] = {{"alloc", f_alloc},     {"free", f_free},   {"read", f_read},       {"write", f_write}, {"read32", f_read32},
-                                    {"write32", f_write32}, {"claim", f_claim}, {"release", f_release}, {"info", f_info},   {NULL, NULL}};
+                                    {"write32", f_write32}, {"claim", f_claim}, {"release", f_release}, {"info", f_info},   {"scale16", f_scale16},
+                                    {NULL, NULL}};
 
 /* A new script state starts: no variable holds an address or a channel number of the old one, so nothing can use or
  * free them any more. A channel that stays connected to a peripheral also takes the data that a new channel for the
@@ -324,6 +386,11 @@ void dma_setup_script(ag_Agent *A, sal_State *S)
     ag_adddoc(A, "dma.write", "(address, data)", "Copies the string data to address. The range must be inside one block from dma.alloc. Returns the number of bytes.");
     ag_adddoc(A, "dma.read32", "(address [, count])", "Returns count (default 1, at most 16) 32-bit words from address, as integers from 0 to 0xFFFFFFFF. The chip is little-endian. The address is a multiple of 4.");
     ag_adddoc(A, "dma.write32", "(address, value, ...)", "Writes 1 to 16 32-bit words to address and the addresses after it, for example the three words of a DMA descriptor.");
+    ag_adddoc(A, "dma.scale16", "(address, bytes, mul [, shift])",
+              "Changes sound samples in a block: each signed 16-bit little-endian sample becomes sample * mul >> shift (shift 0 to 15, default 0), "
+              "and a result outside -32768 to 32767 gets the nearest limit. Returns the number of samples that got a limit. Use it for the volume "
+              "of sound that you play (mul 1, shift 3 is one eighth) and for the gain of sound that you recorded (mul 8 is 8 times louder). It is "
+              "about 1000 times faster than a loop in a script. The range must be inside one block from dma.alloc.");
     ag_adddoc(A, "dma.claim", "(direction)", "direction is \"tx\" (memory to peripheral, a GDMA OUT channel) or \"rx\" (peripheral to memory, a GDMA IN channel). Reserves a GDMA channel of that direction that the firmware does not use, and returns its number (0 to 4). The firmware uses GDMA channels too (for example for TLS), so use only a channel that this function gave you. The function changes no register of the channel: you set up the channel and the peripheral with reg (GDMA is at 0x6003F000). At most 2 channels for each direction. Returns nil and a message if no channel is free. A channel stays yours until dma.release or a reset. Two channels with the same peripheral number take the data from each other: release a channel that you do not use.");
     ag_adddoc(A, "dma.release", "(direction, channel)", "Stops and resets the channel and gives it back. Returns true if you had this channel.");
     ag_adddoc(A, "dma.info", "()", "Returns text: one line for each block (address, size), one line for each channel that you have, and the free internal RAM.");

@@ -339,6 +339,20 @@ void ag_stats(ag_Agent *A, ag_Stats *out)
     out->context_bytes = A->ctx_bytes;
 }
 
+int64_t ag_spend(ag_Agent *A, int64_t nusd)
+{
+    if (nusd < -A->st.other_nusd)       /* a correction cannot take back more than the platform added */
+        nusd = -A->st.other_nusd;
+    A->st.spent_nusd += nusd;
+    A->st.other_nusd += nusd;
+    return A->cfg.spend_cap_nusd - A->st.spent_nusd;
+}
+
+void ag_set_cap(ag_Agent *A, int64_t nusd)
+{
+    A->cfg.spend_cap_nusd = nusd > 0 ? nusd : 2000000000LL;
+}
+
 /* 1234 → "1.2k"; write into dst, return dst */
 static const char *kfmt(char *dst, size_t cap, int64_t n)
 {
@@ -353,7 +367,7 @@ static const char *kfmt(char *dst, size_t cap, int64_t n)
 
 static void account(ag_Agent *A, const ag_Reply *r, int64_t ms)
 {
-    char a[16], b[16], c[16], d[16];
+    char a[16], b[16], c[16], d[16], other[48] = "";
     int64_t cost = r->in_tokens * A->cfg.price_in + r->out_tokens * A->cfg.price_out + r->cache_read * A->cfg.price_cache_read +
                    r->cache_write * A->cfg.price_cache_write;
     A->st.requests++;
@@ -364,13 +378,16 @@ static void account(ag_Agent *A, const ag_Reply *r, int64_t ms)
     A->st.spent_nusd += cost;
     A->st.thinking_dropped += r->dropped;
     A->st.context_tokens = r->in_tokens + r->cache_read + r->cache_write + r->out_tokens;
+    if (A->st.other_nusd)       /* costs that the platform added with ag_spend: the total is more than the sum of the requests */
+        snprintf(other, sizeof other, " (with $%d.%04d from scripts)", (int)(A->st.other_nusd / 1000000000),
+                 (int)(A->st.other_nusd % 1000000000 / 100000));
     snprintf(A->meter, sizeof A->meter,
              "[harness] request %d | context %s tokens in %d messages | this request: input %s (%s from cache), output %s | "
-             "cost $%d.%04d, total $%d.%04d of $%d.%02d | %d.%d s | memory: context %lu KB, script %lu KB",
+             "cost $%d.%04d, total $%d.%04d%s of $%d.%02d | %d.%d s | memory: context %lu KB, script %lu KB",
              A->st.requests, kfmt(a, sizeof a, A->st.context_tokens), A->nmsg,
              kfmt(b, sizeof b, r->in_tokens + r->cache_read + r->cache_write), kfmt(c, sizeof c, r->cache_read),
              kfmt(d, sizeof d, r->out_tokens), (int)(cost / 1000000000), (int)(cost % 1000000000 / 100000),
-             (int)(A->st.spent_nusd / 1000000000), (int)(A->st.spent_nusd % 1000000000 / 100000),
+             (int)(A->st.spent_nusd / 1000000000), (int)(A->st.spent_nusd % 1000000000 / 100000), other,
              (int)(A->cfg.spend_cap_nusd / 1000000000), (int)(A->cfg.spend_cap_nusd % 1000000000 / 10000000), (int)(ms / 1000),
              (int)(ms % 1000 / 100), (unsigned long)(A->ctx_bytes / 1024), (unsigned long)(sal_memused(A->S) / 1024));
 }

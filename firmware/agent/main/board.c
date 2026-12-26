@@ -264,5 +264,7 @@ void board_setup_script(ag_Agent *A, sal_State *S, void *ud)
     chip_setup_script(A, S);
     sock_setup_script(A, S);
     peer_setup_script(A, S);
+    https_setup_script(A, S);
+    turn_setup_script(A, S);
     store_run_boot(A);      /* last: the boot scripts can use all functions */
 }

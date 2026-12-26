@@ -52,6 +52,11 @@ static ag_Task *find_name(ag_Agent *A, const char *name)
     return NULL;
 }
 
+int ag_in_task(ag_Agent *A)
+{
+    return A->cur_task != 0;
+}
+
 int ag_tasks_count(ag_Agent *A)
 {
     int i, n = 0;

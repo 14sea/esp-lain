@@ -1324,6 +1324,68 @@ static void test_provider(void)
 }
 
 /* ---- Responses that are not correct HTTP, and correct ones in a form that is not usual ---- */
+/* Costs that the platform adds (ag_spend), a cap for one turn (ag_set_cap), and ag_in_task */
+static int task_seen = -1;
+static int f_in_task(sal_State *S, int nargs)
+{
+    (void)nargs;
+    task_seen = ag_in_task(sal_getuserdata(S));
+    return 0;
+}
+
+static void test_spend(void)
+{
+    static const sal_Reg funcs[] = {{"in_task", f_in_task}, {NULL, NULL}};
+    char *r1 = chunked(SSE_TEXT("hello", 1000, 100), 1000);
+    ag_Agent *A = open_agent();
+    ag_Stats st;
+    int64_t cap, cost;
+    CHECK(A != NULL);
+    if (A) {
+        cap = A->cfg.spend_cap_nusd;
+        CHECK(ag_spend(A, 0) == cap);
+        CHECK(ag_spend(A, 5000) == cap - 5000);
+        CHECK(ag_spend(A, -2000) == cap - 3000);
+        CHECK(ag_spend(A, -900000) == cap);     /* a correction takes back only what was added */
+        ag_stats(A, &st);
+        CHECK(st.spent_nusd == 0 && st.other_nusd == 0);
+        /* the total and the status line have the two kinds of cost */
+        ag_spend(A, 7000000);
+        net_reset(1000);
+        net_add(r1);
+        CHECK(ag_turn(A, "hi", 2) == 0);
+        ag_stats(A, &st);
+        cost = st.spent_nusd - 7000000;
+        CHECK(cost > 0 && st.other_nusd == 7000000);
+        CHECK(strstr(A->meter, "(with $0.0070 from scripts)") != NULL);
+        /* a cap for one turn: the turn does not start at this amount, and starts again with the usual cap */
+        ag_set_cap(A, st.spent_nusd);
+        net_reset(1000);
+        net_add(r1);
+        events[0] = 0;
+        CHECK(ag_turn(A, "q", 1) < 0 && net.opens == 0 && strstr(events, "spending cap reached") != NULL);
+        ag_set_cap(A, cap);
+        CHECK(ag_turn(A, "q", 1) == 0 && net.opens == 1);
+        ag_set_cap(A, 0);
+        CHECK(A->cfg.spend_cap_nusd == 2000000000LL);
+        /* a cost of the platform can use the cap up, and a correction gives the room back */
+        ag_stats(A, &st);
+        CHECK(ag_spend(A, 2000000000LL) < 0);
+        net_reset(1000);
+        net_add(r1);
+        CHECK(ag_turn(A, "q", 1) < 0 && net.opens == 0);
+        CHECK(ag_spend(A, -2000000000LL) == 2000000000LL - st.spent_nusd);
+        /* ag_in_task: 0 in a script, 1 in the function of a background task, also when that runs in the sleep() of a script */
+        sal_register(A->S, NULL, funcs);
+        CHECK(ag_in_task(A) == 0);
+        CHECK(ag_script_exec(A, "in_task()", 9, "s", 1000, NULL, 0) == 0 && task_seen == 0);
+        CHECK(ag_script_exec(A, "task.after(1, in_task) sleep(30)", 32, "s", 1000, NULL, 0) == 0 && task_seen == 1);
+        CHECK(ag_in_task(A) == 0);
+        ag_close(A);
+    }
+    free(r1);
+}
+
 static void test_parsing(void)
 {
     static const char body[] = SSE_TEXT("zz", 10, 2);
@@ -1998,6 +2060,7 @@ int main(void)
     test_tasks();
     test_user_control();
     test_provider();
+    test_spend();
     test_parsing();
     test_keep_alive();
     test_open_alloc();

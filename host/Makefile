@@ -40,9 +40,16 @@ build/agent: $(LIBSRCS) $(HDRS) $(AGSRCS) $(AGHDRS) agent_main.c
 	@mkdir -p build
 	$(CC) $(AGFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ $(LIBSRCS) $(AGSRCS) agent_main.c -lssl -lcrypto -lm
 
-test: build/sal build/sal-san build/api_test build/agent_test
+# The HTTP response parser of the firmware: pure C, so its tests run here
+FW := ../firmware/agent/main
+build/httpc_test: $(FW)/httpc.c $(FW)/httpc.h ../tests/httpc_test.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) -I$(FW) -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ $(FW)/httpc.c ../tests/httpc_test.c
+
+test: build/sal build/sal-san build/api_test build/agent_test build/httpc_test
 	@sh ../tests/run.sh
 	@build/agent_test
+	@build/httpc_test
 
 clean:
 	rm -rf build

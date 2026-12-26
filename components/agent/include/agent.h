@@ -114,7 +114,8 @@ typedef struct ag_Stats {
     size_t context_bytes;       /* Memory used by the context */
     int64_t context_tokens;     /* Size of the context at the latest request (tokens) */
     int64_t in_tokens, out_tokens, cache_read_tokens, cache_write_tokens;   /* Totals */
-    int64_t spent_nusd;         /* Estimated total spending (nano-USD) */
+    int64_t spent_nusd;         /* Estimated total spending (nano-USD), with the costs that the platform added */
+    int64_t other_nusd;         /* The part of the total that the platform added with ag_spend */
     int thinking_dropped;       /* Thinking blocks the API dropped because the history was changed, total */
     int connections;            /* Connections that were opened; with keep_alive this is less than the requests */
 } ag_Stats;
@@ -136,6 +137,15 @@ int ag_turn(ag_Agent *A, const char *text, size_t len);
 void ag_stats(ag_Agent *A, ag_Stats *out);
 void ag_reset(ag_Agent *A);                     /* Clear the context (the spending total is kept) */
 
+/* Adds a cost that the platform made outside the requests to the model (for example a request of a script to a
+ * service that costs money) to the estimated spending. All costs have one total and one cap. nusd can be 0, to read
+ * the result only, or negative, to correct an amount that was added before (not more than the platform added in all).
+ * Returns the amount that is left below the cap (0 or less = the cap is reached). */
+int64_t ag_spend(ag_Agent *A, int64_t nusd);
+/* Changes the spending cap (nano-USD; 0 = the default, 2 USD). The platform uses it for a turn that must stop at a
+ * smaller amount than the usual cap, and sets the usual cap again after that turn. */
+void ag_set_cap(ag_Agent *A, int64_t nusd);
+
 /* A note from the harness to the model about something that happened outside the conversation (for example: the board
  * reset while a script ran). It goes in front of the next sentence of the user, in its own block that starts with
  * "[harness] ". It is sent one time: the note is dropped when a request that carries it gets an answer. The text is copied.
@@ -153,6 +163,9 @@ void ag_adddoc(ag_Agent *A, const char *name, const char *signature, const char 
  * Returns the milliseconds until the next task is due (0 = now), or -1 if there are no tasks. */
 int ag_tasks_run(ag_Agent *A);
 int ag_tasks_count(ag_Agent *A);
+/* Not 0 while the function of a background task runs: for a board function that must know who called it (a
+ * background task can run in the middle of a script of a turn, while that script is in sleep()). */
+int ag_in_task(ag_Agent *A);
 
 /* Removes all background tasks, for the platform (for example for a command of the user). Call it from the thread that
  * calls the other functions; the poll callback is a permitted place. The tasks go at the next point where a task can

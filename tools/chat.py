@@ -26,6 +26,11 @@ Key file: any text that contains one sk-... key. The default is secret/claude_ap
 secret/deepseek_api.txt when the model is a deepseek-... model (the name of the model selects
 the API). This tool does not send the key of one provider to a model of the other one.
 
+Speech: scripts on the board can use a speech to text and a text to speech service, which need
+a second key. --speech sends it (default file: secret/deepseek_api.txt). --turns 0.50 permits
+scripts to start turns of the model and to use these services by themselves, until they have
+spent that amount; --turns off takes the permission back. It is off after each reset of the board.
+
 Needs pyserial.
 """
 import argparse
@@ -259,6 +264,16 @@ def provision(b, args, key=True):
             if not got or not got[-1].startswith("setting changed"):
                 sys.exit("failed to set %s=%s: %s" % (name, val, got[-1] if got else "no answer from the board"))
     st = b.status() or st
+    if args.speech and st.get("speechkey") != "set":
+        if "speechkey" not in st:
+            sys.exit("the firmware %s has no speech key: it needs esp-lain 0.16 or later" % st.get("version"))
+        if not os.path.exists(args.speech_key_file):
+            sys.exit("no key file at %s; give one with --speech-key-file" % os.path.normpath(args.speech_key_file))
+        skey = read_key(args.speech_key_file)
+        if not skey or skey.startswith("sk-ant-"):
+            sys.exit("no key for the speech services in %s" % os.path.normpath(args.speech_key_file))
+        got = b.ask("/speechkey " + skey, ("speech key stored", "error:", "busy:"))
+        print("speech key sent" if got and got[-1].startswith("speech key stored") else "the board did not confirm the speech key")
     if key and st.get("key") == "none":
         deepseek = (st.get("model") or "").startswith("deepseek-")
         key_file = args.key_file or os.path.join(HERE, "..", "secret", "deepseek_api.txt" if deepseek else "claude_api.txt")
@@ -279,6 +294,12 @@ def provision(b, args, key=True):
             return
         time.sleep(1)
     sys.exit("wifi did not come up within 40 s")
+
+
+def set_turns(b, args):
+    if args.turns:
+        got = b.ask("/turns off" if args.turns == "off" else "/turns on " + args.turns, ("script turns:", "error:", "busy:"), timeout=15.0)
+        print(got[-1] if got else "the board did not answer /turns")
 
 
 def show(line):
@@ -361,6 +382,11 @@ def main():
     ap.add_argument("--model")
     ap.add_argument("--effort")
     ap.add_argument("--cap", help="spending cap in dollars, for example 1.00")
+    ap.add_argument("--speech", action="store_true", help="send the key for the speech services too (scripts use them with https.request)")
+    ap.add_argument("--speech-key-file", default=os.path.join(HERE, "..", "secret", "deepseek_api.txt"),
+                    help="default: secret/deepseek_api.txt")
+    ap.add_argument("--turns", metavar="DOLLARS",
+                    help="permit scripts to start turns and to use the speech services by themselves, up to this amount; 'off' ends it")
     ap.add_argument("--timeout", type=int, default=180, help="seconds without output before a turn is given up")
     ap.add_argument("--status", action="store_true", help="print the board status and exit; send nothing else")
     ap.add_argument("--run", action="append", metavar="SCRIPT", default=[],
@@ -417,11 +443,17 @@ def main():
         got = b.ask("/wipe", "memory erased")
         print(got[-1] if got else "the board did not answer")
         return
+    if args.turns and args.turns != "off":
+        try:
+            float(args.turns)
+        except ValueError:
+            sys.exit("--turns takes an amount in dollars, for example 0.50, or off")
     if args.run:
-        if args.net:
+        if args.net or args.speech:
             provision(b, args, key=False)
         elif wait_ready(b) is None:
             sys.exit("the board does not answer /status")
+        set_turns(b, args)
         ok = True
         for code in args.run:
             ok = one_turn(b, "/run " + code, args.timeout) and ok
@@ -430,6 +462,7 @@ def main():
     if args.reset:
         b.ask("/reset", "conversation cleared")
         print("conversation cleared")
+    set_turns(b, args)
     if args.message:
         ok = True
         for m in args.message:

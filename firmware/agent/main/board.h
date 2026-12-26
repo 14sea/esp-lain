@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "agent.h"
 
 /* board.c: system information, GPIO, and helpers for the other files */
@@ -43,6 +44,10 @@ int periph_pwm_stop_all(void);  /* returns the number of outputs that ran */
 void dma_setup_script(ag_Agent *A, sal_State *S);
 void chip_setup_script(ag_Agent *A, sal_State *S);     /* chip.c: facts about the chip for scripts */
 int dma_stop_all(void);         /* stops and resets the channels that scripts have; returns their number */
+/* The memory of [addr, addr + n) if it is inside one block from dma.alloc, or NULL. After a write to it, call
+ * dma_block_written with the block number that the first call gave. */
+uint8_t *dma_block_span(int64_t addr, int64_t n, int *blk);
+void dma_block_written(int blk, const uint8_t *p, size_t n);
 
 /* sock.c: TCP client connections */
 void sock_setup_script(ag_Agent *A, sal_State *S);
@@ -50,7 +55,20 @@ void sock_setup_script(ag_Agent *A, sal_State *S);
 /* peer.c: text messages to a second esp-lain board */
 void peer_setup_script(ag_Agent *A, sal_State *S);
 
+/* https.c: HTTPS requests of scripts, and the key for the speech services */
+void https_setup_script(ag_Agent *A, sal_State *S);
+const char *https_set_speech_key(const char *key);      /* NULL = stored (RAM only); or the reason why not */
+void https_forget_speech_key(void);
+bool https_has_speech_key(void);
+void https_tick(void);          /* closes a connection that is of no more use; call it in the agent task, outside scripts */
+
 /* main.c: one status line to the console */
 void board_log(const char *fmt, ...);
+void turn_setup_script(ag_Agent *A, sal_State *S);      /* turns that a script starts */
+/* Money that a board function spends for a script (agent task only). board_spend_ok: is there room for nusd under the
+ * cap, and under the amount that the owner permitted if the script does not run for the person at the console? If
+ * not, `why` gets the reason. board_spend: adds nusd to the spending total (negative = a correction). */
+bool board_spend_ok(int64_t nusd, char *why, size_t cap);
+void board_spend(int64_t nusd);
 
 #endif

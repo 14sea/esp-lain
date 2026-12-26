@@ -11,7 +11,7 @@
  * server-side-fallback: when the safety classifier refuses, the server switches the model and runs again */
 #define AG_BETAS "thinking-binding-controls-2026-08-01,server-side-fallback-2026-07-01"
 
-#define AG_MAX_DOCS 64
+#define AG_MAX_DOCS 80
 #define AG_MAX_DROPS 64
 #define AG_MAX_LINE (2u * 1024 * 1024)      /* Longest SSE line */
 #define AG_MAX_HEADER 8192
@@ -219,7 +219,7 @@ struct ag_Agent {
     char conn_host[80];         /* the host of that connection */
     int64_t conn_idle_ms;       /* the time (cfg.now_ms) when its last response ended */
     int turn;                   /* Request number */
-    char meter[360];            /* Meter line of the previous request; the next user message carries it */
+    char meter[400];            /* Meter line of the previous request; the next user message carries it */
 };
 
 #endif
