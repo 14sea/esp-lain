@@ -19,7 +19,7 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 | Conversation through Bluetooth LE | Complete. Tested with a second ESP32-S3 board as the bridge. Not tested with a telephone. |
 | Bridge firmware (`firmware/blebridge`) | Version 0.3. |
 | Messages between two boards through Bluetooth LE (the peer link) | Complete. Tested with two boards. |
-| Speech services for scripts, and turns that a script starts | The firmware part is complete (firmware 0.16). Tested on the board without the model. The drivers of the model for the microphone and the speaker do not use it yet. |
+| Speech services for scripts, and turns that a script starts | Complete (firmware 0.16). The model made the drivers for conversation by voice itself. Tested on the board with a person who spoke Chinese. |
 
 ## How the system operates
 
@@ -688,7 +688,17 @@ Speech services and turns that a script starts (firmware 0.16, 2026-12-26, the b
 | A background task calls `turn.start` again and again (with the same key) | Satisfactory. Call 12 was refused: too many turns in a short time. |
 | Free internal RAM: idle; with Wi-Fi up and the connection of a script open | 58.2 KB; 53.3 KB. |
 
-Not tested on the board with firmware 0.16: a turn of the model that a script started (this costs model money), a console line during such a turn, `/turns off` during a turn, the end of the amount in the middle of a turn, a request that the time limit stops in the middle of the response, and `/stop` during a request. The host test has the cap for one turn and the cost that the platform adds.
+Conversation by voice, with the real API (firmware 0.16, 2026-12-26, the same board):
+
+| Item | Result |
+|---|---|
+| The model gets the task in one message: a recording into PSRAM and speech to text, playback of the sound of the text to speech service, push to talk with the boot button, a volume with the two other buttons, the condition on the LED and the display, all started by the boot script. The message gave the rules for sound (19 requests, 1.05 dollars, of which 0.003 dollars for speech) | Satisfactory as far as the model could test it. It wrote `lib/voice.lua` (11.5 KB) and `lib/ptt.lua` (2.7 KB). The microphone gives 16-bit mono samples at 15625 Hz, and the WAV header says 16000 Hz. The speaker plays 16-bit mono at 24038 Hz. A long answer is divided at the ends of sentences into parts of 180 bytes, with two 1 MB blocks: the next part is loaded while a part plays. The model found one error of its own with a measurement: its first setting played two samples in each frame (1 second of silence took 0.54 seconds). |
+| The model examined the result without a person: registers, `dma.info()`, the time of a playback of silence, and sound of the text to speech service that it sent to the speech to text service | The clocks were off and the amplifier pins were low after each script. The speech to text service gave the sentence back with one different character in the name. |
+| After a hardware reset, without the model | Satisfactory. The boot script loaded the drivers and started the button task. The volume was the lowest step, the two I2S units were off, and the three amplifier pins were low. |
+| `/turns on 0.30`, then a `/run` script calls `turn.start` with a Chinese sentence | Satisfactory. The turn started, the model answered with one sentence of 44 Chinese characters, the function from `turn.on_reply` got the sound and played it, and the last line was `script turn: done` after 15.6 seconds (3.2 seconds for the model). The cost was 0.0313 dollars: 0.0271 for the model and 0.0041 for the speech. The status line of the harness showed the amount of `/turns on` as the cap of that turn. After the turn, the speaker was off. |
+| `/turns on 10`, then a person holds the boot button and speaks Chinese (4 sentences, 5 requests, 0.048 dollars, of which 0.007 dollars for speech) | Satisfactory. The speech to text service gave the correct text for each sentence, in simplified characters. The model answered in Traditional Chinese, and each turn ended with the spoken answer: 7 to 16 seconds from the recognized text to the end of the playback, of which 1 to 3 seconds for the model. The person asked two times if the model could hear. The model then read the task log by itself, found no error, and told the person to press the volume button. After that the person said that the answer was audible. |
+
+Not tested: the quality of the sound by a measurement, the automatic gain of the recording for a voice that is far away, a console line during a turn that a script started, `/turns off` during a turn, the end of the amount in the middle of a turn, a request that the time limit stops in the middle of the response, and `/stop` during a request. The host test has the cap for one turn and the cost that the platform adds.
 
 Hardware functions and files (firmware 0.2):
 
