@@ -21,6 +21,7 @@ enum {
 
 typedef struct httpc {
     int status;                 /* the status code; 0 until the status line is complete */
+    int in_body;                /* the headers are complete: status and type are final, and the body follows (or `done`) */
     int done;                   /* the response is complete */
     int err;                    /* not 0: one of HTTPC_E_...; the connection is of no use any more */
     int keep;                   /* after `done`: the connection can carry one more request */

@@ -84,12 +84,17 @@ typedef struct ag_Config {
     size_t (*more_text)(void *ud, char *buf, size_t cap);
 
     const char *api_key;        /* The caller guarantees it stays valid until ag_close */
-    const char *model;          /* NULL = "claude-opus-5-5" */
+    const char *model;          /* NULL = "claude-opus-5-6" */
     /* Where the requests go. NULL = found from the name of the model with ag_provider(): the Claude API, or for
      * "deepseek-..." models the endpoint of DeepSeek that takes the message format of the Claude API. */
     const char *api_host, *api_path;
     const char *effort;         /* NULL = "high" */
     int max_tokens;             /* 0 = 32000 */
+    /* The longest time that a reply can have keep-alive events only ("ping") and no other event. After it, the harness
+     * closes the connection and sends the request again: bytes that arrive do not show that the reply makes progress.
+     * A connection that is fully silent is a different case: the transport ends its read after its own time limit.
+     * 0 = 5 minutes. */
+    int stall_ms;
     const char *platform;       /* A short text for the system prompt: what hardware this is, how it talks to people */
 
     /* Prices in nano-USD per token (= USD per million tokens x 1000). 0 = the prices that ag_provider() knows for
@@ -142,6 +147,13 @@ void ag_close(ag_Agent *A);
 /* The user says one sentence; run until the model stops calling tools. 0 = normal end; <0 = error (reported through AG_EV_ERROR) */
 int ag_turn(ag_Agent *A, const char *text, size_t len);
 
+/* For a platform that stops a turn because the person said something new, and not because the person wants to cancel
+ * it. Call it during the turn, before the poll callback reports the stop. Without it, the sentence of a turn that was
+ * stopped before its first request got an answer goes out of the conversation again (the person usually says it one
+ * more time). With it, the sentence stays, so the model reads the two sentences in their sequence. The effect is for
+ * the turn that runs now only. */
+void ag_keep_sentence(ag_Agent *A);
+
 void ag_stats(ag_Agent *A, ag_Stats *out);
 void ag_reset(ag_Agent *A);                     /* Clear the context (the spending total is kept) */
 
@@ -168,12 +180,20 @@ void ag_adddoc(ag_Agent *A, const char *name, const char *signature, const char 
  * that are due. The platform calls it when it waits: between conversation turns, and while it waits for data from the
  * network inside ag_turn (from its transport read). Call it only from the thread that calls the other functions.
  * It does nothing while a script runs or while a request of the user to interrupt waits.
- * Returns the milliseconds until the next task is due (0 = now), or -1 if there are no tasks. */
+ * Returns the milliseconds until the next task is due (0 = now), or -1 if no task is due at a known time (there are
+ * no tasks, or only tasks that wait for an event). */
 int ag_tasks_run(ag_Agent *A);
 int ag_tasks_count(ag_Agent *A);
 /* Not 0 while the function of a background task runs: for a board function that must know who called it (a
  * background task can run in the middle of a script of a turn, while that script is in sleep()). */
 int ag_in_task(ag_Agent *A);
+
+/* Tells the harness that an event of the platform occurred (for example: a pin changed). Each background task that a
+ * script registered for this name with task.on then runs one time, at the next point where tasks run. Signals that
+ * come before that run are one signal; a signal during the run starts one more run. The name has 1 to 15 characters.
+ * The harness does not keep a signal that no task waits for. Call it from the thread that calls the other functions;
+ * the poll callback is a permitted place. Returns the number of tasks that wait for this event. */
+int ag_signal(ag_Agent *A, const char *event);
 
 /* Removes all background tasks, for the platform (for example for a command of the user). Call it from the thread that
  * calls the other functions; the poll callback is a permitted place. The tasks go at the next point where a task can

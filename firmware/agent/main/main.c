@@ -51,7 +51,7 @@
 #include "board.h"
 #include "ble.h"
 
-#define VERSION "0.21"
+#define VERSION "0.22"
 #define AGENT_STACK (64 * 1024)
 #define LINE_CAP 4096
 
@@ -73,7 +73,7 @@ static bool s_in_turn;                  /* the agent task is in a turn of the mo
 
 /* configuration kept in RAM only */
 static char s_key[200];
-static char s_model[64] = "claude-opus-5-5";
+static char s_model[64] = "claude-opus-5-6";
 static char s_effort[16] = "high";
 static int64_t s_cap_nusd = 2000000000LL;
 /* The agent task changes the model, the effort and the cap (/set), and the console task reads them for /status. */
@@ -108,6 +108,11 @@ static int64_t s_turn_refill;
  * script in such work spends under the cap only. All other scripts (a background task, a turn that only a script
  * started, the function from turn.on_reply after it) need the permission of /turns on to spend money. */
 static bool s_for_person;
+/* turn.start(text, "interrupt") from a background task: the sentence must not wait until the work of the moment has
+ * ended. The task itself must end normally, so the stop is in two steps: s_barge_wait is set in the call, and the
+ * first check for an interrupt after the task has ended makes an interrupt of it (as /stop does) and sets s_barged. */
+static bool s_barge_wait, s_barged;
+static bool s_in_reply;                 /* the function from turn.on_reply runs now */
 static bool s_reply_wanted;             /* a sentence from a script went into the turn (or the turns) that run now */
 static bool s_console_joined;           /* a line from the console went into them too */
 static char *s_reply;                   /* the last message of the model in the last turn (REPLY_CAP bytes in PSRAM) */
@@ -359,17 +364,36 @@ static void restart_chip(void)
     esp_restart();      /* not reached */
 }
 
+/* Agent task: must the work of the moment stop? */
+static bool interrupt_wanted(void)
+{
+    if (s_barge_wait && !(s_agent && ag_in_task(s_agent))) {    /* the task that asked for it has ended */
+        s_barge_wait = false;
+        s_barged = true;
+        s_interrupt = true;
+    }
+    return s_interrupt;
+}
+
+/* Agent task, before new work starts: a stop request that came earlier is not for this work. */
+static void interrupt_clear(void)
+{
+    s_barge_wait = s_barged = false;
+    s_interrupt = false;
+}
+
 static int poll_abort(void *ud)
 {
     static int64_t last;
     int64_t now = esp_timer_get_time();
     (void)ud;
     do_halt(NULL, 0);               /* the harness calls this function between the steps of a script: a safe point */
+    board_pin_signals(s_agent);     /* edges of watched pins: the tasks that wait for them run at the next sleep() */
     if (now - last > 50000) {       /* a long script gives up one tick every 50 ms, or the watchdog will complain */
         vTaskDelay(1);
         last = esp_timer_get_time();
     }
-    return s_interrupt;
+    return interrupt_wanted();
 }
 
 /* The text that the model wrote after its last script: turn.last() and the function from turn.on_reply get it. */
@@ -686,17 +710,24 @@ static void saved_load(void)
             s_turns_on ? "" : ", so script turns are off");
 }
 
-/* turn.start(text) -> true; or nil, message */
+/* turn.start(text [, mode]) -> true; or nil, message */
 static int f_turn_start(sal_State *S, int nargs)
 {
     size_t len, i, mark = sizeof TURN_MARK - 1;
     const char *text = sal_checklstring(S, 1, &len);
+    const char *mode = nargs >= 2 && sal_type(S, 2) != SAL_TNIL ? sal_checklstring(S, 2, NULL) : "";
+    bool barge = strcmp(mode, "interrupt") == 0;
     int64_t now = esp_timer_get_time() / 1000;
     char *copy;
     int rc;
-    (void)nargs;
+    if (mode[0] && !barge)
+        sal_error(S, "the mode is \"interrupt\", or no mode");
     if (len < 1 || len > TURN_TEXT_MAX)
         sal_error(S, "the text has 1 to %d bytes", TURN_TEXT_MAX);
+    /* Only a background task can come between the model and its work. A script of a turn that stops its own turn,
+     * or the function from turn.on_reply that stops itself, is an error of the script. */
+    if (barge && !(s_agent && ag_in_task(s_agent)))
+        return board_fail(S, "the mode \"interrupt\" is for a background task");
     if (!s_turns_on)
         return board_fail(S, "the owner did not permit scripts to start turns: the command /turns on does it");
     if (spent_now() - s_turns_base >= s_turns_budget)
@@ -730,6 +761,14 @@ static int f_turn_start(sal_State *S, int nargs)
         return board_fail(S, "a sentence from turn.start waits already");
     } else {
         s_pending = copy;       /* the agent task starts the turn when the script that runs now has ended */
+    }
+    if (barge && rc == 1) {
+        /* A turn runs. It stops when this task has ended, its sentence stays in the conversation, and the text is
+         * the next sentence (the harness does not give it to a turn that was interrupted). */
+        ag_keep_sentence(s_agent);
+        s_barge_wait = true;
+    } else if (barge && s_in_reply) {
+        s_barge_wait = true;    /* the answer of the last turn is spoken now: stop that, then the new turn starts */
     }
     s_turn_tokens--;
     sal_pushboolean(S, 1);
@@ -789,9 +828,15 @@ void turn_setup_script(ag_Agent *A, sal_State *S)
 {
     s_reply_limit_ms = REPLY_LIMIT_MS;      /* a new script state has no function from turn.on_reply */
     sal_register(S, "turn", turn_funcs);
-    ag_adddoc(A, "turn.start", "(text)",
+    ag_adddoc(A, "turn.start", "(text [, mode])",
               "Gives text to the model as a sentence of the person. If no turn runs, it starts one when the script that runs now has ended; if "
               "a turn runs, the model gets the text at its next step. A driver that makes text from an input uses it, for example from speech. "
+              "With the mode \"interrupt\" the sentence does not wait: when the background task that made the call has ended, the firmware "
+              "stops the turn that runs, or the function from turn.on_reply if that one runs, in the same way as /stop (a script gets the "
+              "error \"interrupted by the user\", and its functions from on_fail run). The text then starts the next turn. The sentence of "
+              "the stopped turn stays in the conversation, and the model gets a [harness] line about the stop. Use it when the person "
+              "speaks again and must not wait for the end of an answer. Only a background task can use this mode; if nothing runs, it "
+              "does the same as a call without the mode. "
               "The model sees the text after the mark \"[from a script through turn.start]\". Returns true, or nil and a message. It operates "
               "only while the owner permits it: the command /turns on gives the permission and an amount of money, and when the costs since that "
               "command reach the amount, turn.start (and each request with the speech key that a script makes by itself) is refused until the "
@@ -971,6 +1016,30 @@ static void agent_command(char *line, char *reply, size_t rcap)
             snprintf(reply, rcap, "error: the file system is not available");
         else
             snprintf(reply, rcap, "memory erased (%d files); conversation cleared", n);
+    } else if (strcmp(argv[0], "/format") == 0) {
+        /* Only for a partition that cannot be mounted. The firmware does not format by itself (see store.c), so this
+         * is the one way to a new file system when the partition has data that is not a file system. */
+        uint32_t off = 0, size = 0;
+        if (store_mounted()) {
+            snprintf(reply, rcap, "error: the file system is in use. /format is only for a file partition that cannot be mounted");
+        } else if (!store_partition(&off, &size)) {
+            snprintf(reply, rcap, "error: the partition table has no file partition");
+        } else if (argc != 2 || strcmp(argv[1], "yes") != 0) {
+            snprintf(reply, rcap,
+                     "the file partition cannot be mounted. /format yes erases it and makes a new, empty file system. "
+                     "For a copy first: esptool read_flash 0x%x 0x%x <file>. A reset tries the mount again",
+                     (unsigned)off, (unsigned)size);
+        } else {
+            int rc = store_format();
+            if (rc >= 0 && s_agent)     /* the system prompt of the conversation says that there are no files */
+                ag_reset(s_agent);
+            if (rc == 0)
+                snprintf(reply, rcap, "new file system made; conversation cleared");
+            else if (rc == 1)
+                snprintf(reply, rcap, "the mount was successful this time: nothing was erased; conversation cleared");
+            else
+                snprintf(reply, rcap, "error: cannot make a file system in the file partition");
+        }
     } else if (strcmp(argv[0], "/forget") == 0) {
         if (s_agent) {
             saved_account();
@@ -1084,13 +1153,38 @@ static void agent_command(char *line, char *reply, size_t rcap)
  * Returns the milliseconds until the next task is due, or -1. */
 static int agent_idle(void)
 {
+    int wait;
     do_halt(NULL, 0);
-    return s_agent ? ag_tasks_run(s_agent) : -1;
+    if (!s_agent)
+        return -1;
+    board_pin_signals(s_agent);
+    wait = ag_tasks_run(s_agent);
+    /* The caller waits for data from the network, and an edge of a pin cannot end that wait: look again soon. */
+    if (board_pins_watched() && (wait < 0 || wait > 20))
+        wait = 20;
+    return wait;
+}
+
+/* An interrupt saw something that a background task waits for. If the agent task is idle, it waits for a message
+ * without a time limit: this token ends the wait. One token at most is in the queue, and the queue has space for
+ * it and for one message, so the token never takes the place of a line of the console. */
+static char s_wake_token;
+static volatile bool s_wake_queued;
+void board_wake_from_isr(void)
+{
+    BaseType_t hp = pdFALSE;
+    if (!s_wake_queued && s_msgs) {
+        char *t = &s_wake_token;
+        s_wake_queued = true;
+        if (xQueueSendFromISR(s_msgs, &t, &hp) != pdTRUE)
+            s_wake_queued = false;
+    }
+    portYIELD_FROM_ISR(hp);
 }
 
 static int stop_wanted(void)
 {
-    return s_interrupt;
+    return interrupt_wanted();
 }
 
 /* One sentence to the model. The checks before it are done. script: the sentence (or a part of it) came from
@@ -1115,6 +1209,9 @@ static int model_turn(const char *text, bool script)
     ag_stats(s_agent, &after);
     ag_set_cap(s_agent, s_cap_nusd);
     s_reply_ok = rc == 0;
+    if (rc != 0 && s_barged)    /* the line goes into the next message for the model, before the new sentence */
+        ag_tell(s_agent, "The firmware stopped your turn at this point, because a script gave it a new sentence of the person "
+                         "(turn.start with the mode \"interrupt\"). The sentence follows.");
     if (!s_for_person && rc != 0 && after.spent_nusd >= limit && limit < s_cap_nusd)
         say("script turns: the amount from /turns on is used; send /turns on again");
     if (s_note && after.requests > before.requests) {       /* a request with the note got an answer */
@@ -1131,10 +1228,20 @@ static void reply_function(void)
     static const char code[] = "local f = __turn_reply if f then f(turn.last()) end";
     static char res[400];
     size_t i;
+    int failed;
     if (!s_agent)
         return;
-    s_interrupt = false;
-    if (ag_script_exec(s_agent, code, sizeof code - 1, "reply", s_reply_limit_ms, res, sizeof res)) {
+    interrupt_clear();
+    s_in_reply = true;
+    failed = ag_script_exec(s_agent, code, sizeof code - 1, "reply", s_reply_limit_ms, res, sizeof res);
+    s_in_reply = false;
+    if (failed && s_barged) {
+        /* not a failure of the function: a new sentence came, and the person does not want to hear the rest */
+        say("reply function: stopped for a new sentence");
+        ag_tell(s_agent, "The firmware stopped the function from turn.on_reply while it ran, because a script gave it a new sentence "
+                         "of the person (turn.start with the mode \"interrupt\"). If that function spoke your last answer, the person "
+                         "possibly did not hear all of it.");
+    } else if (failed) {
         char line[300];
         for (i = 0; res[i]; i++)
             if (res[i] == '\n' || res[i] == '\r')
@@ -1161,7 +1268,7 @@ static void agent_task(void *arg)
     store_init();
     say("starting: scripts");
     if (!store_mounted())
-        say("error: cannot mount the file system; fs functions are not available");
+        say("error: cannot mount the file system. The file partition was not changed. The fs functions are not available; /format tells you more");
     if (store_safe_mode())
         say("safe mode: %s", store_safe_reason());
     s_note = store_boot_note();
@@ -1184,7 +1291,8 @@ static void agent_task(void *arg)
         if (s_agent) {
             /* Nothing else runs now: this is the time for the background tasks. A /stop that came while nothing ran
              * is not meant for the task that starts next. */
-            s_interrupt = false;
+            interrupt_clear();
+            board_pin_signals(s_agent);
             wait = ag_tasks_run(s_agent);
             s_ntasks = ag_tasks_count(s_agent);
         }
@@ -1202,9 +1310,13 @@ static void agent_task(void *arg)
         }
         if (!msg && xQueueReceive(s_msgs, &msg, wait < 0 ? portMAX_DELAY : pdMS_TO_TICKS(wait) ? pdMS_TO_TICKS(wait) : 1) != pdTRUE)
             continue;
+        if (msg == &s_wake_token) {     /* from an interrupt: nothing to do here, the tasks run at the start of the loop */
+            s_wake_queued = false;
+            continue;
+        }
         {
             char reply[256] = "";
-            s_interrupt = false;
+            interrupt_clear();
             s_for_person = !script;
             s_reply_wanted = script;
             s_console_joined = false;
@@ -1248,7 +1360,7 @@ static void agent_task(void *arg)
                  * the turn failed or was interrupted. It is the next sentence, and the board stays busy until it is done. */
                 while ((more = more_next(&more_script, &more_console)) != NULL) {
                     bool by_script = more_script && !more_console;
-                    s_interrupt = false;
+                    interrupt_clear();
                     if (by_script && !s_turns_on) {     /* the owner took the permission back during the turn */
                         say("script turn: not started, script turns are off");
                         free(more);
@@ -1475,14 +1587,14 @@ static void idle_command(int argc, char **argv)
         int n = net_scan(scan_cb, NULL);
         say("scan done %d", n);
     } else {
-        say("error: unknown command. /status /scan /wifi /eap /key /speechkey /set /turns /save /unsave /stats /run /reset /wipe /forget /stop /halt /reboot /ble");
+        say("error: unknown command. /status /scan /wifi /eap /key /speechkey /set /turns /save /unsave /stats /run /reset /wipe /format /forget /stop /halt /reboot /ble");
     }
 }
 
 /* Is this a command that the agent task must run? */
 static bool for_agent(const char *line)
 {
-    static const char *const names[] = {"/run", "/set", "/reset", "/wipe", "/forget", "/stats", "/turns", "/save", "/unsave"};
+    static const char *const names[] = {"/run", "/set", "/reset", "/wipe", "/format", "/forget", "/stats", "/turns", "/save", "/unsave"};
     size_t i;
     if (strcmp(line, "/turns off") == 0)        /* the console task does this one, so that it works during a turn too */
         return false;
@@ -1554,6 +1666,8 @@ static void feed(Input *in, const char *buf, int n)
             /* nothing */
         } else if (in->from_ble && strncmp(in->line, "/save", 5) == 0 && (in->line[5] == 0 || in->line[5] == ' ')) {
             say("error: /save works on the USB port only");     /* it changes where the keys are for a long time */
+        } else if (in->from_ble && strncmp(in->line, "/format", 7) == 0 && (in->line[7] == 0 || in->line[7] == ' ')) {
+            say("error: /format works on the USB port only");   /* it erases all files, and a copy needs the USB port */
         } else if (in->len && in->line[0] == '/' && !for_agent(in->line)) {
             command(in->line, in->from_ble);
         } else if (in->len) {
@@ -1610,7 +1724,7 @@ void app_main(void)
     usb_serial_jtag_driver_install(&ucfg);
     s_out_lock = xSemaphoreCreateMutex();
     s_more_lock = xSemaphoreCreateMutex();
-    s_msgs = xQueueCreate(1, sizeof(char *));
+    s_msgs = xQueueCreate(2, sizeof(char *));       /* one message, and the token of board_wake_from_isr */
     board_log_record_init();
     /* The agent task first: its stack is one large block of internal RAM, and Wi-Fi leaves no block of this size. */
     TaskHandle_t agent = NULL;

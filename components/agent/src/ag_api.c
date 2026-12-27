@@ -61,6 +61,11 @@ typedef struct Stream {
     ag_Buf a, b;            /* a: text / thinking / tool input JSON / a block kept unchanged; b: signature of a thinking block */
     char id[96], name[48];
     int done;
+    /* To find a reply that stalled. The server sends a "ping" event from time to time while it has nothing to say,
+     * so the connection is not silent, and the read of the transport never gets to its time limit. Only an event
+     * that is not a ping shows progress (also one without text: the server sends such events while the model thinks). */
+    int64_t now;            /* the time when the data that is examined now arrived */
+    int64_t progress;       /* the time of the last event that was not a ping; 0 = no data yet */
     ag_Buf errbody;         /* Response body when the status code is not 200 */
 } Stream;
 
@@ -170,6 +175,11 @@ static void block_stop(Stream *st)
     case B_THINK:
         if (st->a.len)
             ag_event(st->A, AG_EV_THINKING_END, "", 0);
+        /* The signature comes last in the block. A block that was cut off before it (for example at max_tokens) has
+         * none, and the API refuses a thinking block with an empty signature: then each later request of the
+         * conversation would fail. The person saw the summary; the block does not go into the history. */
+        if (!st->b.len)
+            break;
         agb_puts(c, r->nblocks++ ? ",{\"type\":\"thinking\",\"thinking\":" : "{\"type\":\"thinking\",\"thinking\":");
         agb_putjstr(c, st->a.p, st->a.len);
         agb_puts(c, ",\"signature\":");
@@ -214,6 +224,9 @@ static int on_event(void *ud, const char *p, size_t n)
 
     if (!agj_get(p, end, "type", &t, &te))
         return 0;
+    if (agj_streq(t, te, "ping"))
+        return 0;               /* a keep-alive: it does not show progress */
+    st->progress = st->now;
     if (agj_streq(t, te, "content_block_delta")) {
         if (!agj_path(p, end, "delta.type", &t, &te))
             return 0;
@@ -309,10 +322,18 @@ static int on_body(void *ud, const char *data, size_t n)
         seterr(st->r, 0, "interrupted");
         return 1;
     }
+    st->now = st->A->cfg.now_ms(st->A->cfg.plat_ud);
+    if (!st->progress)
+        st->progress = st->now;     /* the time limit starts when the reply starts */
     {
         int rc = ag_sse_feed(&st->sse, data, n);
         if (rc < 0)
             seterr(st->r, 0, "reply line too long or out of memory");
+        else if (rc == 0 && st->now - st->progress > st->A->cfg.stall_ms) {
+            /* The connection is closed (the response is not complete), and the request goes out again. */
+            seterr(st->r, 1, "the reply stalled: only keep-alive events for %d s", (int)((st->now - st->progress) / 1000));
+            rc = 1;
+        }
         return rc;
     }
 }
@@ -364,6 +385,10 @@ int ag_api_request(ag_Agent *A, ag_Reply *r)
             seterr(r, 1, "%s", err);
         else if (!st.done)
             seterr(r, 1, "reply ended before it was complete");
+        else if (!r->stop_reason[0])
+            /* Each complete reply says why it stopped. Without this, the harness cannot know if a tool call is complete
+             * or if the text was cut off: such a reply does not go into the history. */
+            seterr(r, 1, "reply ended without a stop reason");
     }
     agb_putc(&r->content, ']');
     if (r->content.oom)

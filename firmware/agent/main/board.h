@@ -17,6 +17,9 @@ void *board_tmp(size_t n);      /* work buffer in PSRAM; the next call frees it,
  * stops the DMA channels that scripts have. Call it in the agent task only. I2C, the WS2812 pin and pins and
  * peripherals that a script set through `reg` do not change. */
 void board_outputs_off(int *pwm, int *pins, int *dma);
+bool board_pins_watched(void);          /* a script watches the edges of one pin or more (gpio.watch) */
+void board_pin_signals(ag_Agent *A);    /* agent task: signals the events "gpio<pin>" for the edges that came */
+void board_wake_from_isr(void);         /* in main.c: ends the wait of the agent task when it is idle */
 
 /* store.c: files in flash, boot scripts, safe mode, script record, memory of the model */
 /* Call this first in app_main. If the last reset was a reset of the CPU only (a crash, a watchdog, code that restarted
@@ -26,6 +29,8 @@ void store_clean_start(void);
 int store_reset_reason(void);   /* as esp_reset_reason(), but the reason of the first of the two resets */
 void store_init(void);          /* mounts the file system; can take some seconds the first time */
 bool store_mounted(void);
+int store_format(void);         /* for /format: 0 = new file system, 1 = mounted and nothing erased, -1 = failed, -2 = in use */
+bool store_partition(uint32_t *offset, uint32_t *size);    /* where the file partition is in flash */
 bool store_safe_mode(void);
 const char *store_safe_reason(void);
 void store_usage(size_t *total, size_t *used);

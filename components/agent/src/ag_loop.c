@@ -169,7 +169,7 @@ static int build_sysprompt(ag_Agent *A)
 
 /* ---- Providers ----
  * The model name selects the API endpoint and the prices (nano-USD per token) for the cost estimate.
- * Claude Opus 5.5: 4 / 20 USD per million tokens, cache read 0.20, cache write estimated at 1.25x the input price.
+ * Claude Opus 5.6 (and 5.5): 4 / 20 USD per million tokens, cache read 0.20, cache write estimated at 1.25x the input price.
  * DeepSeek (prices of 2026-12, peak hours; off-peak is half, so the estimate is an upper limit): its endpoint takes the
  * message format of the Claude API and ignores the fields it does not know. */
 typedef struct Provider {
@@ -214,11 +214,13 @@ ag_Agent *ag_open(const ag_Config *cfg)
     memset(A, 0, sizeof *A);
     A->cfg = *cfg;
     if (!A->cfg.model)
-        A->cfg.model = "claude-opus-5-5";
+        A->cfg.model = "claude-opus-5-6";
     if (!A->cfg.effort)
         A->cfg.effort = "high";
     if (A->cfg.max_tokens <= 0)
         A->cfg.max_tokens = 32000;
+    if (A->cfg.stall_ms <= 0)
+        A->cfg.stall_ms = 300000;
     if (!A->cfg.platform)
         A->cfg.platform = "not described.";
     {
@@ -330,6 +332,11 @@ void ag_note(ag_Agent *A, const char *text, size_t len)
         agb_reset(&A->note);
         A->note.oom = 0;
     }
+}
+
+void ag_keep_sentence(ag_Agent *A)
+{
+    A->keep_sentence = 1;
 }
 
 void ag_stats(ag_Agent *A, ag_Stats *out)
@@ -575,6 +582,7 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
     int was = A->nmsg, tnote, first = 1, pics = 0;
 
     A->aborted = 0;
+    A->keep_sentence = 0;
     /* Before the sentence is stored: at the cap, each new try would add it to the conversation again. */
     if (A->st.spent_nusd >= A->cfg.spend_cap_nusd) {
         char capbuf[24];
@@ -635,7 +643,9 @@ int ag_turn(ag_Agent *A, const char *text, size_t len)
             /* This sentence failed before getting any answer: remove it, so it does not become two sentences when the user says it again */
             /* Only for the first request of the turn: later, a script can have changed the conversation (ctx.compact, ctx.drop),
              * and message `was` is then not the sentence of the person. */
-            if (first && A->nmsg == was + 1 && A->msgs[was].role == 'u' && !(A->msgs[was].flags & MSG_TOOL_RESULT))
+            /* Not after ag_keep_sentence: the turn stopped for a new sentence of the person, and that one follows this one. */
+            if (first && A->nmsg == was + 1 && A->msgs[was].role == 'u' && !(A->msgs[was].flags & MSG_TOOL_RESULT) &&
+                !(A->aborted && A->keep_sentence))
                 agc_pop(A);
             return -1;
         }

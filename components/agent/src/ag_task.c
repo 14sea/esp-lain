@@ -1,6 +1,6 @@
 /* Background tasks: script functions that the harness calls later, in the same interpreter.
  *
- * A script registers a function with task.every or task.after. The function then runs when it is due and no other
+ * A script registers a function with task.every, task.after or task.on. The function then runs when it is due and no other
  * script runs: when the platform calls ag_tasks_run (between conversation turns, while it waits for the network), while
  * the harness waits before a retry, and while a script is in sleep(). There is one interpreter and no preemption, so a
  * task can be late, and two script functions never run at the same time.
@@ -8,6 +8,9 @@
  * The functions are kept in the global table __tasks (id -> function), because the interpreter has no registry.
  * Each run has its own time limit. A task that raises an error or passes its limit is removed; the model gets a line
  * about it in its next message. What a task prints goes to a log of limited size, which task.log() returns.
+ *
+ * A task from task.on has no time: it is due when the platform signalled its event (ag_signal) since its last run
+ * started. The platform records what occurred (for example the edges of a pin); the task reads that record.
  *
  * An interrupt of the user (Ctrl-C) stops one run only: a task that repeats stays. A driver is a task that always runs,
  * and the user must be able to stop a turn without the loss of the drivers. The platform removes tasks for the user
@@ -50,6 +53,33 @@ static ag_Task *find_name(ag_Agent *A, const char *name)
         if (A->tasks[i].id && strcmp(A->tasks[i].name, name) == 0)
             return &A->tasks[i];
     return NULL;
+}
+
+/* Does the task stay after a run? */
+static int repeats(const ag_Task *t)
+{
+    return t->period_ms != 0 || t->event[0] != 0;
+}
+
+static int is_due(const ag_Task *t, int64_t t_now)
+{
+    return t->event[0] ? t->signalled : t->due <= t_now;
+}
+
+int ag_signal(ag_Agent *A, const char *event)
+{
+    int i, n = 0;
+    for (i = 0; i < AG_MAX_TASKS; i++) {
+        ag_Task *t = &A->tasks[i];
+        if (!t->id || !t->event[0] || strcmp(t->event, event) != 0)
+            continue;
+        n++;
+        if (!t->signalled) {
+            t->signalled = 1;
+            t->due = now(A);        /* the sequence of the runs: the task that waits longest runs first */
+        }
+    }
+    return n;
 }
 
 int ag_in_task(ag_Agent *A)
@@ -167,7 +197,7 @@ static int f_tramp(sal_State *S, int nargs)
     sal_geti(S, -1, A->cur_task);
     if (sal_type(S, -1) != SAL_TFUNCTION)
         sal_error(S, "the function of the task is gone");
-    if (t && t->period_ms == 0) {
+    if (t && !repeats(t)) {
         sal_pushnil(S);
         sal_seti(S, -3, A->cur_task);
     }
@@ -213,6 +243,7 @@ static void run_task(ag_Agent *A, ag_Task *t, int nested)
     sal_checkstack(S, 4);
     strcpy(name, t->name);
     strcpy(A->cur_name, name);
+    t->signalled = 0;           /* a signal that comes during the run is for the next run */
     A->cur_task = id;
     A->deadline = t0 + t->limit_ms;     /* its own limit, also inside the sleep() of a script that has less time left */
     if (!nested && A->cfg.script_mark) {
@@ -240,7 +271,7 @@ static void run_task(ag_Agent *A, ag_Task *t, int nested)
     if (st != SAL_OK) {
         const char *msg = sal_tolstring(S, -1, NULL);
         char text[240];
-        if (st == SAL_ERRLIMIT && msg && strcmp(msg, AG_MSG_INTERRUPT) == 0 && t && t->period_ms) {
+        if (st == SAL_ERRLIMIT && msg && strcmp(msg, AG_MSG_INTERRUPT) == 0 && t && repeats(t)) {
             /* The user interrupted: only this run stops. (A one-time task cannot run again: its function is gone.) */
             snprintf(text, sizeof text, "Background task \"%s\": the user interrupted one run; the task stays", name);
             log_line(A, text);
@@ -259,10 +290,12 @@ static void run_task(ag_Agent *A, ag_Task *t, int nested)
         return;
     t->runs++;
     t->last_ms = (int)(now(A) - t0);
-    if (st != SAL_OK || t->period_ms == 0) {
+    if (st != SAL_OK || !repeats(t)) {
         remove_task(A, t);
         return;
     }
+    if (t->event[0])
+        return;
     t->due += t->period_ms;
     if (t->due <= now(A))       /* late by a period or more: do not run the missed times */
         t->due = now(A) + t->period_ms;
@@ -273,9 +306,12 @@ static int next_due(ag_Agent *A)
 {
     int64_t best = -1, t = now(A);
     int i;
-    for (i = 0; i < AG_MAX_TASKS; i++)
-        if (A->tasks[i].id && (best < 0 || A->tasks[i].due < best))
+    for (i = 0; i < AG_MAX_TASKS; i++) {
+        if (!A->tasks[i].id || (A->tasks[i].event[0] && !A->tasks[i].signalled))
+            continue;           /* a task that waits for an event has no time */
+        if (best < 0 || A->tasks[i].due < best)
             best = A->tasks[i].due;
+    }
     if (best < 0)
         return -1;
     return best <= t ? 0 : best - t > 1000000 ? 1000000 : (int)(best - t);
@@ -314,7 +350,7 @@ int ag_tasks_poll(ag_Agent *A, int nested)
         int64_t t = now(A);
         int i, pick = -1;
         for (i = 0; i < AG_MAX_TASKS; i++)
-            if (A->tasks[i].id && !(done & (1u << i)) && A->tasks[i].due <= t && (pick < 0 || A->tasks[i].due < A->tasks[pick].due))
+            if (A->tasks[i].id && !(done & (1u << i)) && is_due(&A->tasks[i], t) && (pick < 0 || A->tasks[i].due < A->tasks[pick].due))
                 pick = i;
         if (pick < 0)
             break;
@@ -407,18 +443,31 @@ void ag_task_note_sent(ag_Agent *A)
 
 /* ---- Script functions ---- */
 
-static int add_task(sal_State *S, int nargs, int repeat)
+enum { T_AFTER, T_EVERY, T_ON };
+
+static int add_task(sal_State *S, int nargs, int kind)
 {
     ag_Agent *A = agent_of(S);
-    int64_t ms = sal_checkinteger(S, 1), limit;
-    const char *name = NULL;
-    size_t nlen = 0, k;
+    int repeat = kind == T_EVERY;
+    int64_t ms = 0, limit;
+    const char *name = NULL, *event = NULL;
+    size_t nlen = 0, elen = 0, k;
     ag_Task *t, *old;
     int i, id;
     char auto_name[16];
 
-    if (ms < (repeat ? PERIOD_MIN_MS : 0) || ms > PERIOD_MAX_MS)
-        sal_error(S, repeat ? "the period is %d to %d ms" : "the delay is %d to %d ms", repeat ? PERIOD_MIN_MS : 0, PERIOD_MAX_MS);
+    if (kind == T_ON) {
+        event = sal_checklstring(S, 1, &elen);
+        if (elen == 0 || elen >= sizeof t->event)
+            sal_error(S, "an event name has 1 to %d characters", (int)sizeof t->event - 1);
+        for (k = 0; k < elen; k++)
+            if (event[k] <= ' ' || event[k] >= 127 || event[k] == '"' || event[k] == '\\')
+                sal_error(S, "an event name can contain only visible ASCII characters, and not '\"' or '\\'");
+    } else {
+        ms = sal_checkinteger(S, 1);
+        if (ms < (repeat ? PERIOD_MIN_MS : 0) || ms > PERIOD_MAX_MS)
+            sal_error(S, repeat ? "the period is %d to %d ms" : "the delay is %d to %d ms", repeat ? PERIOD_MIN_MS : 0, PERIOD_MAX_MS);
+    }
     if (sal_type(S, 2) != SAL_TFUNCTION)
         sal_error(S, "argument 2 must be a function");
     if (nargs >= 3 && sal_type(S, 3) != SAL_TNIL)
@@ -471,6 +520,8 @@ static int add_task(sal_State *S, int nargs, int repeat)
     memcpy(t->name, name, nlen);
     t->period_ms = repeat ? ms : 0;
     t->due = now(A) + ms;
+    if (event)
+        memcpy(t->event, event, elen);     /* it runs after the next signal; one that came before this call is not for it */
     t->limit_ms = (int)limit;
     sal_pushinteger(S, id);
     return 1;
@@ -478,12 +529,17 @@ static int add_task(sal_State *S, int nargs, int repeat)
 
 static int f_every(sal_State *S, int nargs)
 {
-    return add_task(S, nargs, 1);
+    return add_task(S, nargs, T_EVERY);
 }
 
 static int f_after(sal_State *S, int nargs)
 {
-    return add_task(S, nargs, 0);
+    return add_task(S, nargs, T_AFTER);
+}
+
+static int f_on(sal_State *S, int nargs)
+{
+    return add_task(S, nargs, T_ON);
 }
 
 static int f_stop(sal_State *S, int nargs)
@@ -523,12 +579,19 @@ static int f_list(sal_State *S, int nargs)
         if (b->len)
             agb_putc(b, '\n');
         agb_printf(b, "%d %s: ", k->id, k->name);
-        if (k->period_ms)
+        if (k->event[0])
+            agb_printf(b, "on event %s, ", k->event);
+        else if (k->period_ms)
             agb_printf(b, "every %d ms, ", (int)k->period_ms);
         else
             agb_puts(b, "one time, ");
-        agb_printf(b, "limit %d ms, runs %d, last run took %d ms, next in %d ms%s", k->limit_ms, k->runs, k->last_ms,
-                   k->due > t ? (int)(k->due - t) : 0, k->id == A->cur_task ? " (running now)" : "");
+        agb_printf(b, "limit %d ms, runs %d, last run took %d ms, ", k->limit_ms, k->runs, k->last_ms);
+        if (k->event[0])
+            agb_puts(b, k->signalled ? "next now" : "waits for the event");
+        else
+            agb_printf(b, "next in %d ms", k->due > t ? (int)(k->due - t) : 0);
+        if (k->id == A->cur_task)
+            agb_puts(b, " (running now)");
     }
     if (b->oom)
         sal_error(S, "not enough memory");
@@ -557,7 +620,8 @@ static int f_log(sal_State *S, int nargs)
     return 1;
 }
 
-static const sal_Reg task_funcs[] = {{"every", f_every}, {"after", f_after}, {"stop", f_stop}, {"list", f_list}, {"log", f_log}, {NULL, NULL}};
+static const sal_Reg task_funcs[] = {{"every", f_every}, {"after", f_after}, {"on", f_on},  {"stop", f_stop},
+                                     {"list", f_list},   {"log", f_log},     {NULL, NULL}};
 
 void ag_task_open(ag_Agent *A)
 {
@@ -565,8 +629,9 @@ void ag_task_open(ag_Agent *A)
     sal_register(A->S, "task", task_funcs);
     ag_adddoc(A, "task.every", "(ms, fn [, name [, limit_ms]])", "Registers fn as a background task: the harness calls fn() every ms milliseconds (at least 10), also after this script has ended. Returns the id of the task. A task with the same name is replaced. One run of fn can take limit_ms (default 1000, at most 10000). A task does not run while another script runs, except when that script is in sleep(), so it can be late. If fn raises an error or passes its limit, the task is stopped and a [harness] line tells you. An interrupt of the user stops one run only; the task stays. ctx.drop and ctx.compact are not available in a task.");
     ag_adddoc(A, "task.after", "(ms, fn [, name [, limit_ms]])", "As task.every, but fn runs one time, ms milliseconds from now.");
+    ag_adddoc(A, "task.on", "(event, fn [, name [, limit_ms]])", "As task.every, but without a period: fn runs one time after the firmware signalled the event with this name. The help of the function that makes an event gives its name (for example gpio.watch). Signals that come before fn starts are one run; a signal during the run starts one more run. fn gets no arguments: it reads what occurred with the function of that device. A signal that came before this call does not start fn.");
     ag_adddoc(A, "task.stop", "(id or name)", "Removes a task. Returns true if there was one.");
-    ag_adddoc(A, "task.list", "()", "Returns one line for each task: id, name, period, limit, number of runs, time of the last run, time to the next run.");
+    ag_adddoc(A, "task.list", "()", "Returns one line for each task: id, name, period or event, limit, number of runs, time of the last run, time to the next run.");
     ag_adddoc(A, "task.log", "([clear])", "Returns what the tasks printed (each line starts with the task name) and the lines about stopped tasks. Only the newest 4096 bytes are kept. task.log(true) also empties the log.");
 }
 

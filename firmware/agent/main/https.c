@@ -6,6 +6,13 @@
  * body of a response can go into one: sound that a script recorded or will play does not go through the memory of
  * the interpreter (2 MB).
  *
+ * A response in pieces (the option stream). A speech service sends sound at approximately the speed at which it is
+ * played, so a script that waits for the full response starts to play some seconds late. With stream = true,
+ * https.request returns when the headers of the response are complete, and the script gets the body with calls to
+ * https.more while it plays the first part. There is no second task for this: the script calls https.more between
+ * its other work, and the TCP stack holds the bytes that came in the meantime. https.cancel, a different request, or
+ * the end of the script run closes the connection, so the part that nobody wants is not downloaded.
+ *
  * The speech key. The model has no sound input or output, so a script that wants speech uses a service: speech to
  * text and text to speech. That service has its own key, and the owner gives it with the command /speechkey. The key
  * is in RAM only, as the key of the model is. A script never gets it: a script asks for it with key = "speech", and
@@ -43,6 +50,8 @@
 #define TIMEOUT_DEFAULT 30000
 #define TIMEOUT_MAX 300000
 #define SLICE_MS 50                     /* the longest wait between two checks of the time limit */
+#define MORE_WAIT_MAX 1000              /* the longest wait of one https.more call */
+#define MORE_BYTES_MAX (64 * 1024)      /* one https.more call reads this much at most, then the script gets control again */
 
 /* ---- The speech key and the addresses that get it ---- */
 
@@ -210,12 +219,23 @@ static int64_t now_ms(void)
     return esp_timer_get_time() / 1000;
 }
 
+/* A response whose body comes in pieces (the option stream): the state between https.request and the https.more
+ * calls. The memory of the block is found again at each call, because the script can free the block in the meantime. */
+static struct {
+    bool active;
+    bool ended, cut;            /* the last request with the option stream is complete: https.more tells this again */
+    httpc resp;
+    int64_t addr, cap, len;     /* the range of the block, and the bytes that are in it */
+    int64_t deadline;
+} s_stream;
+
 static void conn_close(void)
 {
     if (s_tls)
         esp_tls_conn_destroy(s_tls);
     s_tls = NULL;
     s_open_req = false;
+    s_stream.active = false;
 }
 
 /* Did the server close an idle connection, or send something that nobody asked for? Then it is of no use.
@@ -329,6 +349,41 @@ static int read_some(sal_State *S, char *buf, size_t cap, int64_t deadline)
         n = esp_tls_conn_read(s_tls, buf, cap);
         if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE)
             continue;
+        return n < 0 ? -1 : n;
+    }
+}
+
+/* For https.more: reads the bytes that are there, or waits for the first ones until the time `until`.
+ * > 0 = the number, 0 = the server closed the connection, -1 = failure, -2 = nothing came. */
+static int read_now(sal_State *S, char *buf, size_t cap, int64_t until)
+{
+    for (;;) {
+        int n, fd = -1;
+        ag_script_left(S);
+        if (esp_tls_get_bytes_avail(s_tls) <= 0) {
+            int64_t left = until - now_ms();
+            fd_set r;
+            struct timeval tv = {0, 0};
+            if (left > SLICE_MS)
+                left = SLICE_MS;
+            if (left > 0)
+                tv.tv_usec = (suseconds_t)(left * 1000);
+            if (esp_tls_get_conn_sockfd(s_tls, &fd) != ESP_OK || fd < 0)
+                return -1;
+            FD_ZERO(&r);
+            FD_SET(fd, &r);
+            if (select(fd + 1, &r, NULL, NULL, &tv) == 0) {
+                if (now_ms() >= until)
+                    return -2;
+                continue;
+            }
+        }
+        n = esp_tls_conn_read(s_tls, buf, cap);
+        if (n == ESP_TLS_ERR_SSL_WANT_READ || n == ESP_TLS_ERR_SSL_WANT_WRITE) {    /* a TLS record that is not complete */
+            if (now_ms() >= until)
+                return -2;
+            continue;
+        }
         return n < 0 ? -1 : n;
     }
 }
@@ -466,7 +521,7 @@ static uint8_t *block_range(sal_State *S, int idx, const char *what, size_t *len
 static int f_request(sal_State *S, int nargs)
 {
     static const char *const methods[] = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"};
-    static const char *const known[] = {"headers", "body", "into", "max", "timeout_ms", "port", "key"};
+    static const char *const known[] = {"headers", "body", "into", "max", "timeout_ms", "port", "key", "stream"};
     static const char *const fixed[] = {"host", "content-length", "transfer-encoding", "connection", "expect", "upgrade", "accept-encoding"};
     const char *method = sal_checklstring(S, 1, NULL), *host = sal_checklstring(S, 2, NULL), *path = sal_checklstring(S, 3, NULL);
     Part parts[PARTS];
@@ -477,7 +532,8 @@ static int f_request(sal_State *S, int nargs)
     size_t body_len = 0, i, max = STR_DEFAULT;
     int64_t timeout = TIMEOUT_DEFAULT, port = 443, deadline, cost = 0, charged = 0;
     int nparts = 0, idx, kind = 0, attempt, m;
-    bool has_body = false, keyed = false, head_only, own_agent = false;
+    bool has_body = false, keyed = false, head_only, own_agent = false, stream = false;
+    int64_t into_addr = 0;
 
     sal_checkstack(S, 40);
     for (m = 0; m < (int)(sizeof methods / sizeof methods[0]) && strcmp(method, methods[m]) != 0; m++)
@@ -501,7 +557,7 @@ static int f_request(sal_State *S, int nargs)
             for (k = 0; name && k < sizeof known / sizeof known[0] && strcmp(name, known[k]) != 0; k++)
                 ;
             if (!name || k == sizeof known / sizeof known[0])
-                sal_error(S, "unknown option \"%.30s\"; the options are headers, body, into, max, timeout_ms, port, key", name ? name : "(not a string)");
+                sal_error(S, "unknown option \"%.30s\"; the options are headers, body, into, max, timeout_ms, port, key, stream", name ? name : "(not a string)");
             sal_pop(S, 1);
         }
     }
@@ -554,9 +610,20 @@ static int f_request(sal_State *S, int nargs)
         option_table(S, idx, "into");
         sink.dst = (char *)block_range(S, idx, "into", &sink.cap, &sink.blk);
         sink.block = true;
+        into_addr = (int64_t)(uintptr_t)sink.dst;
+    }
+    if ((idx = option(S, nargs, "stream")) != 0) {
+        if (sal_type(S, idx) != SAL_TBOOLEAN)
+            sal_error(S, "option stream: true or false");
+        stream = sal_toboolean(S, idx);
+        if (stream && (!sink.block || head_only))
+            sal_error(S, "option stream: it needs the option into, and a method that is not \"HEAD\"");
+        if (stream && kind == K_ASR)    /* the cost of this service is in its answer, which the firmware then does not read */
+            sal_error(S, "option stream: not for /v1/tools/asr");
     }
     if (!work_memory())
         return board_fail(S, "not enough memory");
+    s_stream.ended = false;     /* https.more is for the newest request only */
 
     /* The request line and the headers. The key is not here yet. */
     s_hlen = 0;
@@ -676,6 +743,10 @@ static int f_request(sal_State *S, int nargs)
                 charged = cost;
             }
             while (!resp.done && !resp.err && !sink.cut) {
+                /* stream: the script gets control when the headers are complete. Not for a status that is not 2xx: its
+                 * body is the reason of the failure and it is short, so it comes in this call, as without the option. */
+                if (stream && resp.in_body && resp.status >= 200 && resp.status <= 299)
+                    break;
                 n = read_some(S, s_rx, RX_CAP, deadline);
                 if (n <= 0)
                     break;
@@ -683,6 +754,22 @@ static int f_request(sal_State *S, int nargs)
             }
             if (n == 0)
                 httpc_eof(&resp);
+        }
+        if (sent && n > 0 && stream && !resp.done && !resp.err && !sink.cut && resp.in_body && resp.status >= 200 && resp.status <= 299) {
+            /* The body comes with https.more. The connection has a request that is not complete (s_open_req stays
+             * set), so nothing else uses it. The cost was added when the request was sent, and that is the real
+             * cost: the status tells that the service accepted the request. */
+            s_stream.resp = resp;
+            s_stream.addr = into_addr;
+            s_stream.cap = (int64_t)sink.cap;
+            s_stream.len = (int64_t)sink.len;
+            s_stream.deadline = deadline;
+            s_stream.active = true;
+            sal_pushinteger(S, resp.status);
+            sal_pushinteger(S, (int64_t)sink.len);
+            sal_pushstring(S, resp.type);
+            sal_pushboolean(S, 0);
+            return 4;
         }
         /* Complete, or cut at the size that the script permitted: the two are an answer for the script. */
         if (sent && !resp.err && (resp.done || (sink.cut && resp.status)))
@@ -728,6 +815,11 @@ static int f_request(sal_State *S, int nargs)
         }
         board_spend(real - charged);
     }
+    if (stream) {       /* the response was complete at once (or was not 2xx): https.more then tells "done" and reads nothing */
+        s_stream.ended = true;
+        s_stream.cut = sink.cut;
+        s_stream.len = (int64_t)sink.len;
+    }
     sal_pushinteger(S, resp.status);
     if (sink.block)
         sal_pushinteger(S, (int64_t)sink.len);
@@ -736,6 +828,93 @@ static int f_request(sal_State *S, int nargs)
     sal_pushstring(S, resp.type);
     sal_pushboolean(S, sink.cut);
     return 4;
+}
+
+/* The response that came in pieces is at its end, or failed. */
+static void stream_end(bool keep)
+{
+    s_stream.active = false;
+    s_open_req = false;
+    if (keep)
+        s_idle_ms = now_ms();
+    else
+        conn_close();
+}
+
+/* https.more([wait_ms]) -> bytes, done, cut; or nil, message */
+static int f_more(sal_State *S, int nargs)
+{
+    int64_t wait = sal_optinteger(S, nargs, 1, 0), until, got = 0;
+    Sink sink = {0};
+    httpc *r = &s_stream.resp;
+    const char *fail = NULL;
+    int n = 1;
+    if (wait < 0 || wait > MORE_WAIT_MAX)
+        sal_error(S, "wait_ms is 0 to %d", MORE_WAIT_MAX);
+    if (!s_stream.active && s_stream.ended) {   /* complete already: the same answer again, so a loop of the script ends correctly */
+        sal_pushinteger(S, s_stream.len);
+        sal_pushboolean(S, 1);
+        sal_pushboolean(S, s_stream.cut);
+        return 3;
+    }
+    if (!s_stream.active || !s_tls)
+        return board_fail(S, "no response is in progress (a request with the option stream starts one; a different request, "
+                             "https.cancel, an error or the end of the script run ends it)");
+    sink.dst = (char *)dma_block_span(s_stream.addr, s_stream.cap, &sink.blk);
+    if (!sink.dst) {
+        conn_close();
+        return board_fail(S, "the block for the response is not there any more");
+    }
+    sink.cap = (size_t)s_stream.cap;
+    sink.len = (size_t)s_stream.len;
+    sink.block = true;
+    until = now_ms() + wait;
+    while (!r->done && !r->err && !sink.cut && got < MORE_BYTES_MAX) {
+        if (now_ms() > s_stream.deadline) {
+            fail = "timeout: the time limit of the request (timeout_ms) is over";
+            break;
+        }
+        n = read_now(S, s_rx, RX_CAP, until);
+        if (n <= 0)
+            break;
+        httpc_feed(r, s_rx, (size_t)n, sink_put, &sink);
+        s_stream.len = (int64_t)sink.len;       /* before the next point where the script can stop */
+        got += n;
+        until = 0;      /* after the first bytes: take what is there, and do not wait for more */
+    }
+    if (n == 0)
+        httpc_eof(r);
+    if (!fail && n == -1)
+        fail = "the connection failed in the middle of the response";
+    else if (!fail && r->err == HTTPC_E_EOF)
+        fail = "the connection closed before the end of the response";
+    else if (!fail && r->err)
+        fail = "the response is not correct HTTP/1.1";
+    if (fail) {
+        conn_close();
+        return board_fail(S, "%s", fail);
+    }
+    sal_pushinteger(S, (int64_t)sink.len);
+    sal_pushboolean(S, r->done || sink.cut);
+    sal_pushboolean(S, sink.cut);
+    if (r->done || sink.cut) {
+        s_stream.ended = true;
+        s_stream.cut = sink.cut;
+        stream_end(r->done && r->keep && !sink.cut);
+    }
+    return 3;
+}
+
+/* https.cancel() -> true if a response was in progress */
+static int f_cancel(sal_State *S, int nargs)
+{
+    bool was = s_stream.active;
+    (void)nargs;
+    s_stream.ended = false;
+    if (was)
+        conn_close();       /* the server stops when the connection is gone: the rest is not downloaded */
+    sal_pushboolean(S, was);
+    return 1;
 }
 
 /* https.open(host [, port]) -> true; or nil, message */
@@ -758,11 +937,12 @@ static int f_open(sal_State *S, int nargs)
     return 1;
 }
 
-static const sal_Reg https_funcs[] = {{"request", f_request}, {"open", f_open}, {NULL, NULL}};
+static const sal_Reg https_funcs[] = {{"request", f_request}, {"more", f_more}, {"cancel", f_cancel}, {"open", f_open}, {NULL, NULL}};
 
 void https_setup_script(ag_Agent *A, sal_State *S)
 {
     conn_close();       /* a new script state starts with no connection */
+    s_stream.ended = false;
     sal_register(S, "https", https_funcs);
     ag_adddoc(A, "https.request", "(method, host, path [, options])",
               "Sends one HTTPS request and waits for the response (TLS; the certificate of the server is checked). method is \"GET\", \"POST\", "
@@ -771,7 +951,7 @@ void https_setup_script(ag_Agent *A, sal_State *S)
               "one after the other, each part a string or {address, bytes} for a range of a block from dma.alloc (the firmware adds "
               "Content-Length); into = {address, bytes}: the body of the response goes into this range of a block and not into a string; max = "
               "the largest body that comes back as a string (default 65536, at most 524288); timeout_ms for the full request (default 30000); "
-              "port (default 443); key = \"speech\" (see below). Returns status, body, content_type, cut: the status code, the body as a string "
+              "port (default 443); key = \"speech\" (see below); stream = true (see https.more). Returns status, body, content_type, cut: the status code, the body as a string "
               "(with into: the number of bytes that were written), the Content-Type of the response, and true if the body was larger than max or "
               "than the range, so that its end is missing. Returns nil and a message if no complete response came (no Wi-Fi, no connection, "
               "timeout); sys.log() then has more details. A redirect is not followed. The connection stays open about 50 seconds for the next "
@@ -786,6 +966,26 @@ void https_setup_script(ag_Agent *A, sal_State *S)
               "cost money (speech to text 0.116 USD for an hour of sound; text to speech 0.45 USD for 10000 characters, a character outside ASCII "
               "counts 2). The firmware adds its estimate to your spending total, and it refuses the request (nil and a message) when the cap has "
               "no room, or when the owner did not permit scripts to spend money by themselves (see turn.start).");
+    ag_adddoc(A, "https.more", "([wait_ms])",
+              "Gets more of a response that comes in pieces. A request with the options into = {address, bytes} and stream = true returns "
+              "when the headers of the response are complete (status, the bytes that are in the range until now, content_type, false), and "
+              "the rest of the body comes with this function: each call reads what the server sent since the last call and writes it into "
+              "the range, after the bytes that are there. If nothing came, it waits wait_ms (0 to 1000, default 0) for the first bytes. "
+              "Returns bytes, done, cut: the total number of bytes in the range, done = true when no more bytes come, and cut = true when "
+              "that is because the range was full before the end of the body. After done, each more call gives the same answer, also when "
+              "the full response came with the request already. Returns nil and a message when the response failed (the connection "
+              "closed, the time limit timeout_ms of the request is over) or when no request with stream was made. Use it to "
+              "play sound while it arrives: the text to speech service sends sound at approximately the speed of speech, so start to play "
+              "when some tenths of a second are there, and call https.more between the pieces that you play; the bytes wait in the "
+              "network stack between the calls, so call it at least each 100 ms. Background tasks run when you call sleep() between the "
+              "calls. One response at a time. Get all of it in the script that made the request: the firmware closes the connection "
+              "when the board has no more work (after the turn, after the run of a background task, after the function from "
+              "turn.on_reply). A different https.request closes it too. A response with a status that is not 2xx is never in pieces: the "
+              "request returns it complete. The speech "
+              "key is permitted with stream for /v1/tools/tts; the cost is the same.");
+    ag_adddoc(A, "https.cancel", "()",
+              "Stops a response that comes in pieces: the connection closes, and the part that did not come is not downloaded. Use it when "
+              "the sound is not wanted any more. Returns true if a response was in progress.");
     ag_adddoc(A, "https.open", "(host [, port])",
               "Opens the connection for https.request before the request is ready, for example while a recording runs: the request that comes "
               "then does not wait for the start of TLS. Returns true (also if the connection is open already), or nil and a message. There is one "

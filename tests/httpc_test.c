@@ -217,8 +217,34 @@ static void test_after_end(void)
     CHECK(httpc_feed(&p, in, strlen(in), NULL, NULL) == strlen(in) && p.done && p.body_bytes == 1);
 }
 
+/* in_body: the caller can use the status and the type before the body is complete. */
+static void test_in_body(void)
+{
+    static Sink s;
+    httpc p;
+    const char *head = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\n";
+    const char *in = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    httpc_init(&p, 0);
+    s.len = 0;
+    CHECK(httpc_feed(&p, head, strlen(head), sink, &s) == strlen(head));
+    CHECK(p.status == 200 && !p.in_body && !p.done);        /* the empty line did not come yet */
+    CHECK(httpc_feed(&p, "\r\n", 2, sink, &s) == 2);
+    CHECK(p.in_body && !p.done && !p.err && strcmp(p.type, "audio/pcm") == 0 && s.len == 0);
+    CHECK(httpc_feed(&p, "3\r\nabc\r\n", 8, sink, &s) == 8 && p.in_body && !p.done && s.len == 3);
+    CHECK(httpc_feed(&p, "0\r\n\r\n", 5, sink, &s) == 5 && p.in_body && p.done && p.keep);
+    run(&p, &s, in, strlen(in), 1, 0, 0);
+    CHECK(p.in_body && p.done);                             /* a response without a body */
+    run(&p, &s, "HTTP/1.1 200 OK\r\n\r\n", 19, 0, 0, 1);
+    CHECK(p.in_body && p.done);                             /* the response to HEAD */
+    run(&p, &s, "HTTP/1.1 200 OK\r\n\r\nabc", 22, 0, 0, 0);
+    CHECK(p.in_body && !p.done && s.len == 3);              /* a body that ends with the connection */
+    run(&p, &s, "junk\r\n\r\n", 8, 0, 0, 0);
+    CHECK(!p.in_body && p.err);
+}
+
 int main(void)
 {
+    test_in_body();
     test_cases();
     test_large();
     test_long_headers();

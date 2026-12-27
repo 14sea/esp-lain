@@ -3,6 +3,11 @@
  * The file system is SPIFFS (a part of ESP-IDF) in the "storage" partition. SPIFFS has no
  * directories: "boot/10-led.lua" is one name that contains a slash.
  *
+ * A mount that fails does not format the partition: a failure can have a cause that goes away (a write that a power
+ * loss stopped, a bad read), and a format erases every file of the owner and the memory of the model. The firmware
+ * makes a new file system by itself only in a partition where every byte is 0xff, as in a new flash chip. In all other
+ * cases the partition stays as it is, the fs functions give an error, and the person decides (/format).
+ *
  * fs.write is safe against a power loss: it writes "<name>~" first, then replaces the file.
  * store_init finishes or removes a "<name>~" file that a reset left behind.
  *
@@ -25,6 +30,7 @@
 #include <unistd.h>
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
+#include "esp_partition.h"
 #include "esp_rom_sys.h"
 #include "esp_spiffs.h"
 #include "esp_system.h"
@@ -155,6 +161,66 @@ static void recover(void)
     }
 }
 
+/* Mounts the file system. With `format`, a partition that cannot be mounted gets a new, empty file system first. */
+static bool fs_mount(bool format)
+{
+    esp_vfs_spiffs_conf_t conf = {.base_path = MOUNT, .partition_label = LABEL, .max_files = 4, .format_if_mount_failed = format};
+    if (esp_vfs_spiffs_register(&conf) != ESP_OK)
+        return false;
+    s_mounted = true;
+    recover();
+    return true;
+}
+
+/* Is every byte of the file partition 0xff? This is the condition of a flash chip that was never written, or
+ * that was erased. A partition that cannot be read is not blank. */
+static bool blank(void)
+{
+    enum { STEP = 16384 };
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, LABEL);
+    uint8_t *buf;
+    size_t off, i;
+    bool yes = true;
+    if (!p)
+        return false;
+    buf = heap_caps_malloc(STEP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf)
+        return false;
+    for (off = 0; yes && off < p->size; off += STEP) {
+        size_t n = p->size - off < STEP ? p->size - off : STEP;
+        if (esp_partition_read(p, off, buf, n) != ESP_OK)
+            yes = false;
+        for (i = 0; yes && i < n; i++)
+            if (buf[i] != 0xff)
+                yes = false;
+    }
+    free(buf);
+    return yes;
+}
+
+/* For /format: makes a new file system in a partition that cannot be mounted. All that was in the partition is lost.
+ * Returns 0 = a new, empty file system is there; 1 = the mount was successful this time, and nothing was erased;
+ * -1 = the format or the mount after it failed; -2 = the file system is in use (nothing was done). */
+int store_format(void)
+{
+    if (s_mounted)
+        return -2;
+    if (fs_mount(false))
+        return 1;
+    return fs_mount(true) ? 0 : -1;
+}
+
+/* Where the file partition is in flash, for a person who wants a copy before /format. false = there is no such partition. */
+bool store_partition(uint32_t *offset, uint32_t *size)
+{
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, LABEL);
+    if (!p)
+        return false;
+    *offset = p->address;
+    *size = p->size;
+    return true;
+}
+
 static const char *reset_name(esp_reset_reason_t r)
 {
     switch (r) {
@@ -219,7 +285,6 @@ char *store_boot_note(void)
 
 void store_init(void)
 {
-    esp_vfs_spiffs_conf_t conf = {.base_path = MOUNT, .partition_label = LABEL, .max_files = 4, .format_if_mount_failed = true};
     esp_timer_create_args_t ta = {.callback = stable, .name = "stable"};
     esp_timer_handle_t t;
     esp_reset_reason_t r = s_reason;
@@ -269,9 +334,10 @@ void store_init(void)
     if (esp_timer_create(&ta, &t) == ESP_OK)
         esp_timer_start_once(t, STABLE_US);
 
-    if (esp_vfs_spiffs_register(&conf) == ESP_OK) {
-        s_mounted = true;
-        recover();
+    if (!fs_mount(false) && blank()) {
+        /* a new board, or a flash that was erased: there is nothing to lose */
+        if (fs_mount(true))
+            board_log("the file partition was empty: made a new file system");
     }
 }
 

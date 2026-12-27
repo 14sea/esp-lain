@@ -2,7 +2,7 @@
  * Checks: the request body is valid JSON and its length matches Content-Length; the history is sent again unchanged (the prefix is byte-identical);
  *     chunked encoding and SSE decode under any split; the rules for the tool loop, retry, compaction and deleting messages;
  *     the system prompt of a conversation (function list, session text of the platform), harness notes, script marks;
- *     background tasks. */
+ *     background tasks; a reply that stalls, a reply without a stop reason, thinking blocks without a signature. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +56,7 @@ static int t_write(void *ud, const void *data, size_t len)
 }
 static ag_Agent *read_agent;     /* not NULL: the transport runs the background tasks while it "waits", as a platform does */
 static int read_fails;           /* this many reads fail: a connection that broke, or a wait that the platform ended */
+static int read_wait_ms;         /* each read takes this long on the test clock: a server that sends slowly */
 static int t_read(void *ud, void *buf, size_t cap)
 {
     size_t n = net.curlen - net.pos;
@@ -68,6 +69,7 @@ static int t_read(void *ud, void *buf, size_t cap)
         net.clock += 40;
         ag_tasks_run(read_agent);
     }
+    net.clock += read_wait_ms;
     if (n > cap)
         n = cap;
     if (n > net.step)
@@ -174,6 +176,7 @@ static void net_add(const char *resp)
 
 static size_t result_limit = 300;
 static const char *test_model;          /* NULL = the default model */
+static int test_stall_ms;               /* 0 = the default time limit for a reply that has keep-alive events only */
 
 static ag_Agent *open_agent(void)
 {
@@ -190,6 +193,7 @@ static ag_Agent *open_agent(void)
     c.platform = "test rig with a \"quoted\" name.";
     c.result_limit = result_limit;
     c.model = test_model;
+    c.stall_ms = test_stall_ms;
     return ag_open(&c);
 }
 
@@ -451,6 +455,155 @@ static void test_errors(void)
     free(ok);
     free(bad_input);
     free(cut);
+}
+
+/* A reply that makes no progress, a reply without a stop reason, and thinking blocks that cannot go back to the API */
+#define PING EV("ping", "{\"type\":\"ping\"}")
+#define PING5 PING PING PING PING PING
+#define PING40 PING5 PING5 PING5 PING5 PING5 PING5 PING5 PING5
+#define MSG_START EV("message_start", "{\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}")
+#define TEXT_START(i) EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":" #i ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+#define TEXT_DELTA(i, text) EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":" #i ",\"delta\":{\"type\":\"text_delta\",\"text\":\"" text "\"}}")
+#define THINK_START(i) EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":" #i ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}")
+#define THINK_DELTA(i, text) EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":" #i ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" text "\"}}")
+#define SIGNATURE(i, sig) EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":" #i ",\"delta\":{\"type\":\"signature_delta\",\"signature\":\"" sig "\"}}")
+#define BLOCK_STOP(i) EV("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":" #i "}")
+#define MSG_END(reason) EV("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" reason "\"},\"usage\":{\"output_tokens\":5}}") \
+                        EV("message_stop", "{\"type\":\"message_stop\"}")
+static void test_stall(void)
+{
+    /* the model said a part, then the server sends keep-alive events only, without an end */
+    static const char stalled[] = "HTTP/1.1 200 OK\r\n\r\n" MSG_START TEXT_START(0) TEXT_DELTA(0, "half") PING40;
+    /* keep-alive events before the first event of the reply: the time limit starts at the first data, not at the first event */
+    static const char stalled_start[] = "HTTP/1.1 200 OK\r\n\r\n" PING40;
+    char *ok = chunked(SSE_TEXT("fine", 10, 2), 50);
+    /* many keep-alive events, but never for a long time without an event of the reply between them. One of these
+     * events has no text: the server sends such events while the model thinks. */
+    char *slow = chunked(MSG_START THINK_START(0) PING5 THINK_DELTA(0, "") PING5 THINK_DELTA(0, "") PING5 THINK_DELTA(0, "Plan")
+                         PING5 SIGNATURE(0, "SIGSLOW") BLOCK_STOP(0) PING5 TEXT_START(1) PING5 TEXT_DELTA(1, "slow ")
+                         PING5 TEXT_DELTA(1, "answer") PING5 BLOCK_STOP(1) PING5 MSG_END("end_turn"), 4096);
+    char *pings = chunked(MSG_START TEXT_START(0) PING40 TEXT_DELTA(0, "late") BLOCK_STOP(0) MSG_END("end_turn"), 4096);
+    static const char no_reason[] = "HTTP/1.1 200 OK\r\n\r\n" MSG_START TEXT_START(0) TEXT_DELTA(0, "no reason") BLOCK_STOP(0)
+                                    EV("message_delta", "{\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":5}}")
+                                    EV("message_stop", "{\"type\":\"message_stop\"}");
+    static const char null_reason[] = "HTTP/1.1 200 OK\r\n\r\n" MSG_START TEXT_START(0) TEXT_DELTA(0, "null reason") BLOCK_STOP(0)
+                                      EV("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":5}}")
+                                      EV("message_stop", "{\"type\":\"message_stop\"}");
+    /* the reply got to max_tokens in the thinking: the block has no signature */
+    char *cut_think = chunked(MSG_START THINK_START(0) THINK_DELTA(0, "Long plan") BLOCK_STOP(0) MSG_END("max_tokens"), 4096);
+    /* the same, and the stream has no stop event for the block */
+    char *cut_open = chunked(MSG_START THINK_START(0) THINK_DELTA(0, "Open plan") MSG_END("max_tokens"), 4096);
+    /* a block without a signature before a text block and a tool call that are complete */
+    char *unsigned_tool = chunked(MSG_START THINK_START(0) THINK_DELTA(0, "Unsigned") BLOCK_STOP(0) TEXT_START(1) TEXT_DELTA(1, "I look.") BLOCK_STOP(1)
+                                  EV("content_block_start", "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_u\",\"name\":\"run\",\"input\":{}}}")
+                                  EV("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"code\\\": \\\"return 5\\\"}\"}}")
+                                  BLOCK_STOP(2) MSG_END("tool_use"), 4096);
+    /* a block with a signature and no text is correct (the summary can be absent): it stays */
+    char *empty_signed = chunked(MSG_START THINK_START(0) THINK_DELTA(0, "") SIGNATURE(0, "SIGEMPTY") BLOCK_STOP(0) TEXT_START(1) TEXT_DELTA(1, "done")
+                                 BLOCK_STOP(1) MSG_END("end_turn"), 4096);
+    ag_Agent *A;
+    ag_Stats st;
+    size_t l;
+    const char *m;
+
+    /* ---- a reply with keep-alive events only ---- */
+    test_stall_ms = 15000;
+    A = open_agent();
+    CHECK(A != NULL);
+    /* Each read gives 30 bytes at most and takes one second: a keep-alive event (35 bytes) comes each 1.2 seconds, and
+     * the longest event of a reply needs 5 seconds. */
+    read_wait_ms = 1000;
+    net_reset(30);
+    net_add(stalled);
+    net_add(ok);
+    CHECK(ag_turn(A, "q1", 2) == 0);
+    CHECK(net.opens == 2);
+    CHECK(strstr(events, "<STATUS:request failed (the reply stalled: only keep-alive events for 1") != NULL);
+    CHECK(strstr(events, "<TEXT:fine>") != NULL);
+    ag_stats(A, &st);
+    CHECK(st.messages == 2 && st.requests == 1);        /* the part of the stalled reply is not in the history */
+    m = messages_of(1, &l);
+    CHECK(strstr(m, "half") == NULL);
+
+    net_reset(30);
+    net_add(stalled_start);
+    net_add(ok);
+    CHECK(ag_turn(A, "q2", 2) == 0);
+    CHECK(net.opens == 2 && strstr(events, "the reply stalled") != NULL);
+
+    /* events of the reply between the keep-alive events: no stall, although the full reply takes much longer than the limit */
+    net_reset(30);
+    net_add(slow);
+    CHECK(ag_turn(A, "q3", 2) == 0);
+    CHECK(net.opens == 1 && strstr(events, "stalled") == NULL);
+    CHECK(strstr(events, "<THINK:Plan>") != NULL && strstr(events, "<TEXT:slow ><TEXT:answer>") != NULL);
+    ag_close(A);
+
+    /* the default limit is 5 minutes: 40 seconds of keep-alive events are not a stall */
+    test_stall_ms = 0;
+    A = open_agent();
+    net_reset(30);
+    net_add(pings);
+    CHECK(ag_turn(A, "q4", 2) == 0);
+    CHECK(net.opens == 1 && strstr(events, "<TEXT:late>") != NULL && strstr(events, "stalled") == NULL);
+    read_wait_ms = 0;
+
+    /* ---- a reply that ends without a stop reason: a new try, and the reply does not go into the history ---- */
+    net_reset(4096);
+    net_add(no_reason);
+    net_add(null_reason);
+    net_add(ok);
+    CHECK(ag_turn(A, "q5", 2) == 0);
+    CHECK(net.opens == 3);
+    CHECK(strstr(events, "<STATUS:request failed (reply ended without a stop reason); retrying in 2 s>") != NULL);
+    m = messages_of(2, &l);
+    CHECK(strstr(m, "no reason") == NULL && strstr(m, "null reason") == NULL);
+    ag_stats(A, &st);
+    CHECK(st.messages == 4);
+    ag_close(A);
+
+    /* ---- thinking blocks without a signature ---- */
+    A = open_agent();
+    net_reset(4096);
+    net_add(cut_think);
+    CHECK(ag_turn(A, "think long", 10) == 0);
+    CHECK(strstr(events, "<THINK:Long plan><THINK_END:>") != NULL);         /* the person saw the summary */
+    CHECK(strstr(events, "<STATUS:the reply stopped with stop_reason: max_tokens>") != NULL);
+    ag_stats(A, &st);
+    CHECK(st.messages == 1 && st.requests == 1);        /* the reply had no block that can go back: no assistant message */
+    net_reset(4096);
+    net_add(cut_open);
+    CHECK(ag_turn(A, "again", 5) == 0);
+    CHECK(strstr(events, "<THINK:Open plan><THINK_END:>") != NULL);
+    m = messages_of(0, &l);
+    CHECK(strstr(m, "thinking") == NULL && strstr(m, "signature") == NULL);
+    CHECK(strstr(m, "think long") != NULL && strstr(m, "again") != NULL);
+    ag_stats(A, &st);
+    CHECK(st.messages == 1);
+    /* the blocks after it stay, and the tool call runs */
+    net_reset(4096);
+    net_add(unsigned_tool);
+    net_add(empty_signed);
+    CHECK(ag_turn(A, "look", 4) == 0);
+    CHECK(strstr(events, "<THINK:Unsigned>") != NULL && strstr(events, "<RESULT:=> 5>") != NULL);
+    m = messages_of(1, &l);
+    CHECK(strstr(m, "Unsigned") == NULL && strstr(m, "\"signature\":\"\"") == NULL);
+    CHECK(strstr(m, "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I look.\"},{\"type\":\"tool_use\",\"id\":\"toolu_u\"") != NULL);
+    /* a signature without text: the block is correct and goes back unchanged */
+    net_reset(4096);
+    net_add(ok);
+    CHECK(ag_turn(A, "last", 4) == 0);
+    m = messages_of(0, &l);
+    CHECK(strstr(m, "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"SIGEMPTY\"},{\"type\":\"text\",\"text\":\"done\"}]") != NULL);
+    ag_close(A);
+
+    free(ok);
+    free(slow);
+    free(pings);
+    free(cut_think);
+    free(cut_open);
+    free(unsigned_tool);
+    free(empty_signed);
 }
 
 static void test_context(void)
@@ -869,10 +1022,15 @@ static void test_tasks(void)
 /* ---- What the user does while the model or a task works: interrupt, remove the tasks, say more ---- */
 static ag_Agent *ctl_agent;
 static int ctl_calls, ctl_interrupt_at, ctl_stop_at, ctl_stopped;
+static int ctl_keep;            /* the stop is for a new sentence: the platform calls ag_keep_sentence before it reports the stop */
 static int ctl_poll(void *ud)
 {
     (void)ud;
     ctl_calls++;
+    if (ctl_keep && ctl_interrupt_at > 0 && ctl_calls >= ctl_interrupt_at) {
+        ag_keep_sentence(ctl_agent);
+        ctl_keep = 0;
+    }
     if (ctl_stop_at && ctl_calls == ctl_stop_at)
         ctl_stopped = ag_tasks_stop_all(ctl_agent);     /* the platform does this in its poll function */
     if (ctl_interrupt_at < 0)           /* interrupt as soon as a script runs */
@@ -912,6 +1070,106 @@ static const char *tnote_of(ag_Agent *A)
         memcpy(copy, A->tnote.p, n);
     copy[n] = 0;
     return copy;
+}
+
+/* Background tasks that wait for an event of the platform (task.on, ag_signal) */
+static int sig_at, sig_calls;
+static ag_Agent *sig_agent;
+static int sig_poll(void *ud)
+{
+    (void)ud;
+    if (sig_at && ++sig_calls == sig_at)
+        ag_signal(sig_agent, "gpio4");      /* the platform signals from its poll function */
+    return 0;
+}
+
+static void test_events(void)
+{
+    ag_Config c;
+    ag_Agent *A;
+    const char *o;
+    int next;
+
+    memset(&c, 0, sizeof c);
+    c.transport.open = t_open;
+    c.transport.write = t_write;
+    c.transport.read = t_read;
+    c.transport.close = t_close;
+    c.event = on_event;
+    c.now_ms = t_now;
+    c.sleep_ms = t_sleep;
+    c.api_key = "sk-test-KEY";
+    c.poll = sig_poll;
+    sig_agent = A = ag_open(&c);
+    CHECK(A != NULL);
+    CHECK(ag_signal(A, "gpio4") == 0);      /* nobody waits: nothing occurs */
+
+    /* without a signal the task never runs, and it gives no time to wait for */
+    CHECK(strcmp(run(A, "n, m, other = 0, 0, 0 task.on('gpio5', function() other = other + 1 end, 'five') "
+                        "return task.on('gpio4', function() n = n + 1 print('edge', n) end, 'edge')"), "=> 2") == 0);
+    CHECK(ag_tasks_count(A) == 2 && ag_tasks_run(A) == -1);
+    net.clock += 100000;
+    CHECK(ag_tasks_run(A) == -1 && strcmp(run(A, "return n, other"), "=> 0\t0") == 0);
+    o = run(A, "return task.list()");
+    CHECK(strstr(o, "2 edge: on event gpio4, limit 1000 ms, runs 0, last run took 0 ms, waits for the event") != NULL);
+
+    /* a signal: one run of the tasks with this name; many signals before the run are one run */
+    CHECK(ag_signal(A, "gpio4") == 1 && ag_signal(A, "gpio4") == 1 && ag_signal(A, "gpio4") == 1);
+    CHECK(strstr(run(A, "return task.list()"), "runs 0, last run took 0 ms, next now") != NULL);
+    CHECK(ag_tasks_run(A) == -1);       /* it ran, and nothing more is due */
+    CHECK(strcmp(run(A, "return n, other"), "=> 1\t0") == 0);
+    CHECK(ag_tasks_run(A) == -1 && strcmp(run(A, "return n"), "=> 1") == 0);
+    CHECK(strcmp(run(A, "return task.log(true)"), "=> edge: edge\t1\n") == 0);
+
+    /* two tasks for one event run after one signal; a timer task beside them keeps its time */
+    run(A, "task.on('gpio4', function() m = m + 1 end, 'second') t = 0 task.every(100, function() t = t + 1 end, 'timer')");
+    CHECK(ag_signal(A, "gpio4") == 2);
+    next = ag_tasks_run(A);
+    CHECK(next > 0 && next <= 100 && strcmp(run(A, "return n, m, t"), "=> 2\t1\t0") == 0);
+    net.clock += 150;
+    ag_tasks_run(A);
+    CHECK(strcmp(run(A, "return n, m, t"), "=> 2\t1\t1") == 0);
+    run(A, "task.stop('timer') task.stop('second')");
+
+    /* a signal during the run starts one more run */
+    run(A, "n = 0");
+    sig_calls = 0, sig_at = 2;          /* the poll function signals while the task function runs */
+    run(A, "task.on('gpio4', function() n = n + 1 local x = 0 for i = 1, 20000 do x = x + i end end, 'edge')");
+    sig_at = 0;
+    CHECK(ag_signal(A, "gpio4") == 1);
+    sig_calls = 0, sig_at = 3;
+    next = ag_tasks_run(A);
+    sig_at = 0;
+    CHECK(next == 0 && strcmp(run(A, "return n"), "=> 1") == 0);       /* due again at once */
+    CHECK(ag_tasks_run(A) == -1 && strcmp(run(A, "return n"), "=> 2") == 0);
+
+    /* the task runs while a script sleeps, soon after the signal */
+    run(A, "n = 0 task.on('gpio4', function() n = n + 1 end, 'edge')");
+    sig_calls = 0, sig_at = 4;
+    CHECK(strcmp(run(A, "sleep(300) return n"), "=> 1") == 0);
+    sig_at = 0;
+
+    /* a task that fails is removed and the model gets a line, as for a timer task; a signal then finds nobody */
+    run(A, "task.on('gpio4', function() error('bad edge') end, 'edge')");
+    CHECK(ag_signal(A, "gpio4") == 1);
+    ag_tasks_run(A);
+    CHECK(ag_signal(A, "gpio4") == 0 && ag_tasks_count(A) == 1);
+    CHECK(strstr(tnote_of(A), "Background task \"edge\" was stopped: error: ") != NULL && strstr(tnote_of(A), "bad edge") != NULL);
+    CHECK(strcmp(run(A, "return __tasks[2], __tasks[1] ~= nil"), "=> nil\ttrue") == 0);
+
+    /* task.stop removes it; bad names are refused; a signal that came before task.on does not count */
+    CHECK(strcmp(run(A, "return task.stop('five')"), "=> true") == 0 && ag_tasks_count(A) == 0);
+    CHECK(strstr(run(A, "task.on('', function() end)"), "an event name has 1 to 15 characters") != NULL);
+    CHECK(strstr(run(A, "task.on('0123456789abcdef', function() end)"), "an event name has 1 to 15 characters") != NULL);
+    CHECK(strstr(run(A, "task.on('a b', function() end)"), "only visible ASCII characters") != NULL);
+    CHECK(strstr(run(A, "task.on('gpio4', 5)"), "argument 2 must be a function") != NULL);
+    ag_signal(A, "gpio4");
+    run(A, "n = 0 task.on('gpio4', function() n = n + 1 end, 'edge')");
+    CHECK(ag_tasks_run(A) == -1 && strcmp(run(A, "return n"), "=> 0") == 0);
+    /* the system prompt and help() know the function */
+    CHECK(strstr(run(A, "return help('task.on')"), "task.on(event, fn [, name [, limit_ms]])") != NULL);
+    ag_close(A);
+    sig_agent = NULL;
 }
 
 static void test_user_control(void)
@@ -1058,6 +1316,54 @@ static void test_user_control(void)
     events[0] = 0;
     CHECK(ag_turn(A, "wait", 4) == 0);
     CHECK(net.opens == 2 && strstr(events, "retrying") != NULL && strstr(events, "<TEXT:one>") != NULL);
+    /* A turn that stops before its first answer: the sentence goes out of the conversation again... */
+    {
+        ag_Stats st;
+        int before;
+        ag_stats(A, &st);
+        before = st.messages;
+        net_reset(4096);
+        net_add(t1);
+        read_fails = 1;
+        ctl_calls = 0, ctl_interrupt_at = 1;
+        CHECK(ag_turn(A, "first words", 11) < 0);
+        ctl_interrupt_at = 0;
+        ag_stats(A, &st);
+        CHECK(st.messages == before);
+        /* ...but not when the platform stopped the turn for a new sentence (ag_keep_sentence): then the two
+         * sentences go to the model in their sequence, with the line of the platform between them. */
+        net_reset(4096);
+        net_add(t1);
+        net_add(t2);
+        read_fails = 1;
+        ctl_calls = 0, ctl_interrupt_at = 1;
+        ctl_keep = 1;
+        events[0] = 0;
+        CHECK(ag_turn(A, "light on", 8) < 0);
+        ctl_interrupt_at = 0;
+        CHECK(ctl_keep == 0 && strstr(events, "<ERROR:interrupted>") != NULL);
+        ag_stats(A, &st);
+        CHECK(st.messages == before + 1);
+        ag_tell(A, "A new sentence stopped the turn.");
+        CHECK(ag_turn(A, "no, the fan", 11) == 0);
+        m = messages_of(1, &l);
+        o = strstr(m, "{\"type\":\"text\",\"text\":\"light on\"}");
+        CHECK(o != NULL && strstr(m, "first words") == NULL);
+        CHECK(o && (o = strstr(o, "A new sentence stopped the turn.")) != NULL);
+        CHECK(o && (o = strstr(o, "{\"type\":\"text\",\"text\":\"no, the fan\"}")) != NULL);
+        CHECK(o && strstr(o, "\"role\":\"assistant\"") == NULL);       /* one user message with the two sentences: nothing came between them */
+        ag_stats(A, &st);
+        CHECK(st.messages == before + 2);
+        /* the effect was for that turn only */
+        net_reset(4096);
+        net_add(t1);
+        read_fails = 1;
+        ctl_calls = 0, ctl_interrupt_at = 1;
+        CHECK(ag_turn(A, "third words", 11) < 0);
+        ctl_interrupt_at = 0;
+        ag_stats(A, &st);
+        CHECK(st.messages == before + 2);
+    }
     ag_close(A);
     ctl_agent = NULL;
     free(t1), free(t2), free(r1), free(r2);
@@ -2129,10 +2435,12 @@ int main(void)
         test_tool_loop(steps[i], i % 2 ? 5 : 1000);
     test_dropped();
     test_errors();
+    test_stall();
     test_context();
     test_exec();
     test_session();
     test_tasks();
+    test_events();
     test_user_control();
     test_provider();
     test_spend();

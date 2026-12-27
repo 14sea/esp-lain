@@ -83,15 +83,19 @@ static void header_line(httpc *p)
             httpc_init(p, head);
             p->head_bytes = used;
         } else if (p->head || p->status == 204 || p->status == 304) {
+            p->in_body = 1;
             finish(p);
         } else if (p->chunked) {
+            p->in_body = 1;
             p->state = S_CHUNK_SIZE;
         } else if (p->has_len) {
+            p->in_body = 1;
             if (p->left == 0)
                 finish(p);
             else
                 p->state = S_BODY_LEN;
         } else {
+            p->in_body = 1;
             p->state = S_BODY_EOF;
         }
         return;

@@ -10,12 +10,12 @@ This project has its own script interpreter, HTTP client, JSON functions and har
 |---|---|
 | Script interpreter `sal` (`components/sal`) | Complete. All tests are satisfactory on the host computer and on the board. |
 | Harness (`components/agent`) | Operates with the real API on the host computer and on the board. |
-| Board firmware (`firmware/agent`) | Version 0.21. Tested on two board types (0.16 to 0.20: on the board with the microphone only). |
+| Board firmware (`firmware/agent`) | Version 0.22. Tested on two board types (0.16 to 0.20: on the board with the microphone only). |
 | Board functions for scripts | HTTPS requests, GPIO, I2C, ADC, PWM, WS2812, peripheral registers, memory (internal RAM and PSRAM) and channels for DMA, facts about the chip, TCP, files. |
 | Pictures for the model (`see`) | Complete. Tested on the board with frames of the camera. |
 | Files in flash, boot scripts, safe mode | Complete. Tested on the board. |
 | Memory of the model in flash, reset record | Complete. Tested on the board. |
-| Background tasks | Complete. Tested on the board. |
+| Background tasks | Complete. Tested on the board. Since firmware 0.22 a task can also start on an edge of a pin. |
 | Conversation through Bluetooth LE | Complete. Tested with a second ESP32-S3 board as the bridge. Not tested with a telephone. |
 | Bridge firmware (`firmware/blebridge`) | Version 0.3. |
 | Messages and blocks of data between two boards through Bluetooth LE (the peer link) | Complete. Tested with two boards. Blocks of data and `/peer on always`: since firmware 0.21. |
@@ -99,7 +99,7 @@ The default build is for the Freenove ESP32-S3-WROOM CAM board: the system promp
 idf.py -B build-s3unknown -D SDKCONFIG=build-s3unknown/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.s3unknown" build
 ```
 
-The partition table is for a flash of 16 MB. It has two partitions of 3 MB for the application (`ota_0` at `0x10000` and `ota_1`), an `otadata` partition, and a 4 MB partition for files at `0x620000`. The firmware has no update function: the application is always in `ota_0`, and the second partition is there for a later version. The first start formats the file partition. This takes some seconds.
+The partition table is for a flash of 16 MB. It has two partitions of 3 MB for the application (`ota_0` at `0x10000` and `ota_1`), an `otadata` partition, and a 4 MB partition for files at `0x620000`. The firmware has no update function: the application is always in `ota_0`, and the second partition is there for a later version. The first start makes the file system in the file partition. This takes some seconds. Since firmware 0.22 the firmware does this only if the full partition is empty (each byte is 0xFF). Refer to "Files and boot scripts".
 
 Firmware 0.8 and earlier used a different table (one application partition of 1.5 MB, files at `0x200000`). The files of a board do not move to the new table. To keep them, copy them to the computer before you write the new table, and copy them back after it:
 
@@ -163,6 +163,7 @@ You can send a message while the model works. The firmware keeps the message, an
 | `/run <script>` | Runs a script directly. The script and its output do not go to the model. No network and no key are necessary. The output can have a maximum of 4096 bytes. |
 | `/reset` | Clears the conversation. The memory files stay. |
 | `/wipe` | Deletes the memory files of the model and clears the conversation. Other files stay. |
+| `/format`, `/format yes` | Only when the firmware cannot mount the file system (since firmware 0.22). `/format` tells you the condition and the `esptool` command that makes a copy of the partition. `/format yes` erases the partition and makes a new, empty file system. USB port only. |
 | `/forget` | Erases the credentials and the conversation from RAM. The memory files stay. The copy that `/save` wrote to flash stays too, and the next start loads it. |
 | `/stop` or Ctrl-C | Stops the current turn. If a background task runs at that time, only this run of the task stops. The task stays and runs again at its subsequent time. |
 | `/halt` | Removes all background tasks, stops all PWM outputs, makes each pin that a script made an output with `gpio.mode` an input again, and stops the DMA channels that scripts have. You can send it at all times, also during a turn. It does not stop the turn. The model gets a `[harness]` line about it. I2C, the WS2812 pin, and the pins and peripherals that a script set with `reg` do not change. |
@@ -217,6 +218,7 @@ The platform can also give the model text in the middle of a turn:
 | `ctx.compact(summary)` | Replaces the full conversation with a summary when the script ends. |
 | `task.every(ms, fn [, name [, limit_ms]])` | Registers a periodic background task. |
 | `task.after(ms, fn [, name [, limit_ms]])` | Registers a background task that runs one time. |
+| `task.on(event, fn [, name [, limit_ms]])` | Registers a background task that runs each time the platform signals the event with this name. |
 | `task.stop(id or name)`, `task.list()`, `task.log([clear])` | Stop a task, show the tasks, show the output of the tasks. |
 
 ### Pictures for the model
@@ -251,6 +253,7 @@ A background task is a script function that the harness calls later, in the same
 - There is one interpreter and no preemption. Two script functions do not run at the same time.
 - The tasks that are due run while the board is idle and while the board waits for data from the API. They also run while a script is in `sleep()`.
 - A task does not run while a different script runs, unless that script is in `sleep()`. Thus a task can be late. The harness does not run the missed periods later.
+- A task from `task.on` has no time. It waits until the platform signals its event (`ag_signal()`), and then it runs one time at the subsequent point where tasks run. Signals that come before that run count as one. The firmware signals `gpio<pin>` for an edge of a watched pin (refer to "Edges of a pin").
 - Each run has a time limit. The default is 1 second and the maximum is 10 seconds.
 - If a task causes an error or runs longer than its limit, the harness removes the task. The subsequent message to the model then contains a `[harness]` line with the reason.
 - A stop request from the user stops one run of a task that repeats. The task stays, because a driver is a task that always runs. A one-time task that is stopped is removed.
@@ -269,11 +272,14 @@ A background task is a script function that the harness calls later, in the same
 
 ### API settings
 
-- Model: `claude-opus-5-5`. Effort: `high`. Adaptive thinking with summaries.
+- Model: `claude-opus-5-6` (since 2026-12-27; before, `claude-opus-5-5`). Effort: `high`. Adaptive thinking with summaries. The harness always sends the effort, because the default of this model is `medium`. A board that has settings in flash from `/save` keeps the model that was saved: change it with `/set model <name>` and send `/save` again. The test results in this file that are older than this date are from `claude-opus-5-5`.
 - The request is a stream. The tool definition has `eager_input_streaming`, thus the harness does a strict check of the tool input.
 - `thinking.block_binding.prefix_mismatch_behavior` is `drop_block`. When the model deletes messages, the API discards the thinking blocks that are no longer valid. The harness then removes these blocks from the stored conversation.
 - `fallbacks` is `"default"`.
 - Prompt caching is on. The harness sends the stored messages again byte for byte.
+- A reply that stalls (since firmware 0.22). The API sends a `ping` event at intervals while it has no data, so "bytes come" does not show that the reply continues. The harness counts each event that is not a `ping` as progress. If only `ping` events come for 5 minutes (`stall_ms` in `ag_Config`), the harness closes the connection and sends the request again. The limit is long because the model can think for a long time, and a second try costs the thinking again. The firmware also has a limit of 180 seconds for a connection that sends no bytes at all.
+- A reply that ends without a stop reason is not complete: the harness sends the request again and does not store the reply.
+- A thinking block that has no signature (the stream ended in the middle of it) is not stored, because the API refuses a request that contains such a block. A thinking block with a signature and no text is stored, because the API needs it.
 
 ### Other providers
 
@@ -299,7 +305,7 @@ The name of the model selects the API host, the path and the prices for the cost
 | Group | Functions |
 |---|---|
 | `sys` | `info`, `micros`, `delay_us`, `log` |
-| `gpio` | `mode`, `read`, `write` |
+| `gpio` | `mode`, `read`, `write`, `watch`, `events`, `unwatch` (the last three record the edges of a pin, since firmware 0.22) |
 | `i2c` | `setup`, `stop`, `scan`, `write`, `read`, `xfer` (two buses: the last argument is the bus number, 0 or 1; without it, bus 0) |
 | `adc` | `read` (GPIO 1 to 10) |
 | `pwm` | `start`, `stop` (10 Hz to 40 MHz; also the clock for an external device) |
@@ -308,7 +314,7 @@ The name of the model selects the API host, the path and the prices for the cost
 | `dma` | `alloc`, `free`, `read`, `write`, `read32`, `write32`, `scale16` (memory that DMA can use, in internal RAM or in PSRAM), `claim`, `release` (a GDMA channel), `info` |
 | `chip` | `info` (facts about the chip for a script that uses `reg`) |
 | `tcp` | `connect`, `send`, `recv`, `close` (no TLS) |
-| `https` | `request`, `open` (one HTTPS request with one response; the firmware examines the certificate of the server) |
+| `https` | `request`, `open`, `more`, `cancel` (one HTTPS request with one response; the firmware examines the certificate of the server) |
 | `turn` | `start`, `prepare`, `on_reply`, `last` (a script gives a sentence to the model and gets the answer) |
 | `peer` | `send`, `recv`, `info` (text messages to a second esp-lain board) |
 | `fs` | `read`, `write`, `append`, `list`, `remove`, `rename`, `size`, `info` |
@@ -333,6 +339,18 @@ WARNING: Use an API key that you can revoke. With `reg`, a script can use a peri
 
 Since firmware 0.18, the registers of the cache and of the MMU (0x600C4000, 0x600C5000) are read-only for scripts, as the registers of eFuse, SPI0 and SPI1 are. No driver needs a write there, a wrong write damages the memory of the program, and a new mapping would let a script read the partition of `/save`.
 
+### Edges of a pin
+
+Since firmware 0.22. A script cannot use interrupts. A task that reads a pin again and again sees only the level at that moment, so it loses short pulses and cannot measure a time. Thus the firmware records the edges.
+
+- `gpio.watch(pin, edge [, min_us])` starts the record. `edge` is `"rising"`, `"falling"` or `"both"`. An interrupt in the firmware writes the time (the clock of `sys.micros`) and the level after the edge.
+- `gpio.events(pin)` gives the list of the edges since the last call, each one as `{us, level}`, and the number of edges that were lost. The record holds 63 edges. The number of edges since the last call is the length of the list plus the lost edges, so a script can also count pulses.
+- With `min_us`, an edge that comes too soon after the last recorded edge is ignored. This is for a switch that bounces.
+- The firmware signals the event `gpio<pin>` for each edge. A task from `task.on("gpio4", fn)` then runs: less than 1 ms after the edge when the board is idle (measured: 0.5 ms), and at the subsequent `sleep()` step when a script runs (a maximum of approximately 50 ms). A script that does not call `sleep()` delays the task, as for each background task.
+- A maximum of 8 pins. `gpio.unwatch(pin)` stops the record. A new script state has no watches, so a boot script must start them.
+- A signal that is too fast: if more than 5000 edges come in 0.1 seconds, the firmware stops the record of that pin, and `gpio.events` gives `true` as its third value and starts the record again. Without this limit, a clock on a watched pin would use all the processor time. At 24,000 edges for each second, the interrupts used approximately 15% of the processor time.
+- An edge that comes while the firmware writes to the flash (a file, `/save`) gets a late time.
+
 ### HTTPS requests and the speech services
 
 `https.request(method, host, path [, options])` sends one request and waits for the response. It gives the status code, the body, the content type of the response, and `true` if the body was cut. If no complete response comes, it gives `nil` and a message.
@@ -342,6 +360,7 @@ Since firmware 0.18, the registers of the cache and of the MMU (0x600C4000, 0x60
 - There is one connection. It stays open for approximately 50 seconds, so a second request to the same host does not wait for the start of TLS (1 to 2 seconds). `https.open(host)` opens the connection before the request is ready.
 - A redirect is not followed. The firmware cannot decompress a body. TLS 1.2 only.
 - Background tasks do not run during a request. A background task that sends a request needs a time limit that is longer than the default of 1 second.
+- A response in pieces (since firmware 0.22). With `into` and `stream = true`, `https.request` comes back when the headers of the response are complete. `https.more([wait_ms])` then reads the bytes that came since the last call into the block, and gives the total number of bytes, `true` when the response is complete, and `true` when the block was full before the end. `https.cancel()` closes the connection, so the remaining part is not downloaded. The purpose is speech that plays while it downloads: the text to speech service sends sound approximately 3 times faster than it plays, and the first bytes come approximately 1 second after the request (refer to "Test results on the board"). There is no second task: the script calls `https.more` between the pieces that it plays. A different request, the end of the script run, or an error ends the response. A response with a status that is not 2xx always comes complete with the request.
 - `dma.scale16(address, bytes, mul [, shift])` multiplies each signed 16-bit sample in a block by `mul` and divides it by 2 to the power of `shift`. It is for the volume of sound. A loop in a script uses approximately 12 microseconds for each sample.
 
 The model has no sound input and no sound output. For speech, a script uses two services of DeepSeek with `key = "speech"`:
@@ -360,6 +379,7 @@ The model has no sound input and no sound output. For speech, a script uses two 
 Until firmware 0.15, only a line from the console started a turn of the model. Since firmware 0.16, a script can do this. The purpose is conversation by voice: a driver records speech, a service makes text from it, and the driver gives the text to the model.
 
 - `turn.start(text)` gives the text to the model as a sentence of the person. If no turn runs, a turn starts when the current script ends. If a turn runs, the model gets the text at its next step.
+- `turn.start(text, "interrupt")` does not wait (since firmware 0.22). When the background task that made the call has ended, the firmware stops the turn that runs, or the function from `turn.on_reply` if that one runs, in the same way as `/stop`. The text then starts the subsequent turn. The sentence of the stopped turn stays in the conversation, and the model gets a `[harness]` line that tells it about the stop (for a stopped reply function: that the person possibly did not hear all of the answer). Only a background task can use this mode. The purpose is a person who speaks again while the board still works or speaks.
 - The model sees the sentence with the mark `[from a script through turn.start]` at its start. The system prompt tells the model that such a sentence comes from speech recognition, which makes errors, and that its last message will be spoken.
 - `turn.on_reply(fn [, limit_ms])` registers a function. When a turn ends that got a sentence from a script, the firmware calls `fn(text, ok)`. `text` is the last message of the model in that turn: the text that the model wrote after its last script. A speech driver speaks this text. The function has a time limit (default 60 seconds, a maximum of 300 seconds), and `/stop` stops it.
 - `turn.last()` gives the same two values for the last turn.
@@ -418,6 +438,7 @@ What stays possible: a program gives the port the settings of a terminal again a
 ### Files and boot scripts
 
 - The file system is SPIFFS, which is a part of ESP-IDF. It has no directories. A name can contain `/`.
+- A file system that cannot be mounted (since firmware 0.22). Before, the firmware then formatted the partition, so one bad read at a start could erase all the drivers and the memory of the model. Now the firmware makes a new file system by itself only if each byte of the partition is 0xFF (a new board, or after `esptool erase_flash`). In each other condition it changes nothing: the start tells you about it, the `fs` functions give an error, the model gets this fact in its first message, and a reset tries the mount again. `/format yes` is the only way to erase the partition. A board whose flash had other data at the address of the file partition thus needs `/format yes` one time.
 - `fs.write` first writes a temporary file and then replaces the old file. A loss of power does not damage the old file.
 - Each file with the name `boot/<name>.lua` runs when the script state starts, in the sequence of the names. Each one has a time limit of 5 seconds. An error in one boot script does not stop the others.
 
@@ -1141,12 +1162,53 @@ Comparison of two models (firmware 0.6, 2026-12-07, one run for each model, Blue
 
 The DeepSeek cost is the estimate with the peak prices. The tasks are short and easy, thus this comparison shows speed and cost. It does not show which model is better with a difficult task. `deepseek-v4-pro` also gave five correct answers, but it was slower than `deepseek-flash` (20 requests, 78 s) and its cost was 0.029 dollars.
 
+Firmware 0.22 (2026-12-27): no automatic format, edges of a pin, a response in pieces, a new sentence that interrupts. The tests ran on the Freenove board, with the exception of the text to speech test (the board with the microphone, no sound was played). The cost of the turns was 0.06 dollars.
+
+| Item | Result |
+|---|---|
+| The first 64 KB of the file partition are overwritten with random bytes (after a copy of the partition with `esptool`), then 5 starts | Satisfactory. The mount failed each time and the firmware did not format. The 64 KB after the random bytes and 128 KB in the middle of the partition were equal to the copy. `fs.list` gave an error, and `/status` showed `fs=0/0`. |
+| `/format` and `/format yes` with a file system that is mounted | Satisfactory. Refused. |
+| `/format`, then `/format yes`, with the damaged partition | Satisfactory. The first command gave the condition and the `esptool` command. The second made a new file system, and a file could be written and read. |
+| The full partition erased with `esptool erase_region`, then a start | Satisfactory. The firmware made the file system by itself. |
+| The copy written back | Satisfactory. The 12 files were there with the same sizes, and the boot scripts ran. |
+| `gpio.watch` on a pin in `"out"` mode, three writes | Satisfactory. Three edges with the correct levels, 53 and 9 microseconds between them. |
+| 100 pulses, `"rising"` | Satisfactory. 63 edges in the list and 37 counted as lost. |
+| `min_us` of 0.2 seconds, 5 fast edges, then one edge after 0.3 seconds | Satisfactory. 2 edges. |
+| `task.on("gpio2", fn)` while the board is idle, 5 edges from a timer task | Satisfactory. The task ran 0.45 to 0.55 ms after each edge. |
+| The same during `sleep()` of a script | Satisfactory. The task ran 6.6 ms and 0.5 ms after the edge. Without `sleep()` it did not run. |
+| Real signals of the camera chip: the line signal and the pixel clock | Satisfactory. The line signal gave 32 rising edges in 0.2 seconds, 5.7 ms apart. The pixel clock gave 24,000 edges for each second in bursts (9 microseconds apart); a loop of the script was 15% slower during that time. |
+| PWM of 1 kHz for 1 second on the watched pin (the input of the pin switched on with `reg`) | Satisfactory. 1010 edges counted. |
+| PWM of 200 kHz on the watched pin | Satisfactory. The record stopped after 5000 edges and `gpio.events` gave `true` as its third value, two times. The script continued to run (its loop was 12% slower). After the end of the PWM signal the record operated normally. |
+| `stream = true` with a server that sends 4000 bytes during approximately 6 seconds (`httpbin.org/drip`) | Satisfactory. The request came back with the first byte, and 31 calls of `https.more` got the remaining bytes while they came. After the end, `https.more` gave the same answer again. |
+| A block that is smaller than the body; `https.cancel` in the middle; a status of 404; a different request during the response; the end of the script during the response; `timeout_ms` that ends during the response | Satisfactory. Cut at the size of the block with `cut` = `true`; `true` from `https.cancel` and then `nil` from `https.more`; the 404 response came complete with the request; `https.more` gave `nil` and the reason in the last three conditions. |
+| 30,000 bytes with a known pattern, with and without `stream` | Satisfactory. The bytes were equal. |
+| Text to speech with `stream` (44 Chinese characters, 8.6 seconds of sound, the connection open before) | Satisfactory. The headers came 1.1 seconds after the request. Then the sound came approximately 3 times faster than it plays: 1.6 seconds of sound were there after 1.6 seconds, and all of it after 4.0 seconds. Without `stream`, the script gets the first sample after 4.0 seconds. |
+| A turn runs a script that sleeps 40 seconds; a background task calls `turn.start(text, "interrupt")` | Satisfactory. The script stopped with `interrupted by the user`, the turn ended, and the new sentence started the subsequent turn. The model answered it. In a later turn the model could tell the first sentence, the stop note of the harness and the second sentence in the correct sequence. |
+| The function from `turn.on_reply` sleeps 15 seconds (it stands for speech); a task calls `turn.start(text, "interrupt")` after 2 seconds | Satisfactory. The function stopped after 2 seconds and its `on_fail` function ran. The console showed `reply function: stopped for a new sentence`. The second sentence got its answer, and the reply function ran for it. The model could tell that the person possibly did not hear all of the first answer. |
+| Turns with the real API after the changes for a reply that stalls and for thinking blocks (7 requests, with thinking) | Satisfactory. No retry and no error. |
+
+The rules for a reply that stalls, a reply without a stop reason and a thinking block without a signature have host tests only (`tests/agent_test.c`): we could not make the API send such replies. Not tested: a signal on a pin from a real switch, and `/format` from a Bluetooth console (the code refuses it).
+
+The model changes its speech drivers for firmware 0.22 (2026-12-27, the board with the microphone, `claude-opus-5-5`). The owner was near the board and permitted sound.
+
+| Item | Result |
+|---|---|
+| The model gets the task in one message: the new functions, the measured times of the text to speech service, and what the owner wants (speech that plays while it downloads; one push of the button stops the speech or the thinking and starts a recording, and the new sentence interrupts) | 40 requests, 2.36 dollars (0.15 dollars of it for the speech services). The model kept the old files with new names and made almost all tests without sound. One short test with sound. |
+| What the model made for the speech | Each piece is a request with `stream`. `https.more(0)` runs each 20 ms and moves the sound in parts of 80 ms into a ring of 5.1 seconds in PSRAM. The ring plays without a stop, also between two pieces: GDMA descriptors in a circle, and a part that was played is filled with silence, so old data cannot play. When the network is slow, the speaker plays silence and the speech continues where it stopped, when 0.5 seconds of new sound are there. A piece now has a maximum of 240 bytes; the short first piece is gone. |
+| What the model made for the button | A push while it speaks stops the speaker, calls `https.cancel` and starts the recording in the same push. A push while it thinks starts a recording. The sentence goes to `turn.start` with `"interrupt"`. The model also used `gpio.watch` on the button: a short push that its 20 ms poll does not see (during a request that blocks) still stops the speech. |
+| Time from the start of the speech function to the first sound, measured by the model without sound | Before: 2.10 to 2.25 s (short answer), 2.18 to 2.22 s (long answer, with pauses of approximately 0.15 s between pieces). After: 1.54 to 2.15 s and 1.45 to 1.84 s, with no pause between pieces. The remaining wait is mainly the service: its headers come 1.0 to 1.6 s after the request. |
+| A network at half speed, simulated by the model in its test function | 3 pauses of a maximum of 0.9 s. No sound was lost. |
+| Problems that the model found in its own work | A response that a failed test left open kept approximately 11 KB of internal RAM, and `dma.alloc` for the speaker then failed. Now each path calls `https.cancel`, and the descriptors are allocated one time at the start. The owner pushed the button during a test of the model: the board stayed in the condition "listen". The model corrected this. |
+| The owner talked with the board through the button (then with `claude-opus-5-6`): three sentences, and a push during a long answer | The owner reported no problem. The record of the last answer: 47.9 seconds of sound in 3 pieces, the first sound after 1.8 s, no pause, no stall. No error in the logs. |
+
+A limit that the model reported: when its script asks for the subsequent piece, the board is blocked for approximately 1.1 seconds, and a push in that time operates up to 1.2 seconds late. A point for a later change: when the person stops the speech with the button, the reply function ends normally, so the model does not get the `[harness]` line that tells it that the person did not hear all of the answer. The record of the owner's test shows no sentence that interrupted the model while it was thinking, so this path of the driver has no test with a real turn; the firmware function has one (the table above).
+
 ## Limits
 
 - The conversation is in RAM only. Only the files in flash stay after a reset.
-- A background task starts on a time only. There is no start on a GPIO event.
+- A background task starts on a time, or on an edge of a pin (`task.on`, since firmware 0.22). It starts some time after the edge, not in the interrupt.
 - The firmware has no camera driver and no microSD driver.
-- A script cannot use interrupts. It reads the status bits of a peripheral again and again.
+- A script cannot use interrupts. It reads the status bits of a peripheral again and again. The only exception is the record of the edges of a pin (`gpio.watch`).
 - The memory for DMA in internal RAM is approximately 20 KB in total. A block in PSRAM can have 1 MB (since firmware 0.13).
 - The person does not see the pictures that the model gets with `see`.
 - A script gets one camera frame at a time: it has no interrupts, so it cannot read a stream of frames.

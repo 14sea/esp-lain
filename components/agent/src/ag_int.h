@@ -150,8 +150,10 @@ int ag_fail_end(ag_Agent *A, int base, int failed, ag_Buf *note);
 typedef struct ag_Task {
     int id;                     /* 0 = free entry */
     char name[24];
-    int64_t period_ms;          /* 0 = one time */
-    int64_t due;                /* value of now_ms at which it runs next */
+    int64_t period_ms;          /* 0 = one time, or a task that waits for an event */
+    int64_t due;                /* value of now_ms at which it runs next; for an event task, the time of the signal */
+    char event[16];             /* not empty: the task runs after ag_signal with this name, and not on a timer */
+    int signalled;              /* event task: a signal came since its last run started */
     int limit_ms;               /* time limit of one run */
     int runs, last_ms;          /* number of runs; time that the last run took */
 } ag_Task;
@@ -186,6 +188,7 @@ struct ag_Agent {
     size_t out_dropped;         /* Bytes dropped because they exceeded the kept amount */
     int64_t deadline;           /* Deadline of the current script (now_ms) */
     int aborted;                /* The user asked to interrupt */
+    int keep_sentence;          /* ag_keep_sentence: an interrupt does not take the sentence of this turn out */
     ag_Buf pics;                /* Image blocks (JSON, each one after a comma) of the script of the run tool that runs now */
     ag_Buf pic_lines;           /* One text line for each of them */
     int npics;
